@@ -127,16 +127,24 @@ then call `triage_report(3)`.
 ### 7. `appeal_report` — rejected report, new PoC, second triage pays
 
 Call from the **reporter** wallet, only while report 3 is `REJECTED`:
-`appeal_report(3, <poc-xss.md URL>)` — reuse the XSS PoC as the new
-evidence for the checklist (any valid PoC works; the point is the
-appeal path, not the content).
+`appeal_report(3, <poc-ssrf.md URL>)` — use the SSRF PoC as the new
+evidence for the checklist. It must be a *different* valid bug from
+report 1: appealing with the same PoC as another report is correctly
+judged DUPLICATE, not paid (verified on StudioNet 2026-11-30, when
+this step reused the XSS PoC and came back DUPLICATE with the pool
+left at 5 GEN).
 
 - Expected: returns `status` `APPEALED`.
 - Verify with `get_report(3)`: `status` is `APPEALED`,
   `appeal_count` is `1`, `poc_url` is the new URL.
 - Then call `triage_report(3)` again and verify the new verdict the
-  same way as step 4: expect `VALID_PAID`, `severity` `high`,
-  `bounty` `5000000000000000000`, and the pool dropping to `0`.
+  same way as step 5: expect `VALID_PAID`, `severity` `critical`,
+  `bounty` `10000000000000000000` — but the pool only holds 5 GEN
+  after steps 4–5, so expect `VALID_APPROVED` instead (bounty recorded,
+  unpaid) and pay it with `pay_bounty(3)` after topping the pool up
+  with `top_up_program(1)` by 10 GEN (see step 9 for the same flow).
+  After payment the pool is back to 5 GEN, not 0 — step 10's close
+  refund is 5 GEN, not 0.
 - If the appeal triage rejects again, the report becomes
   `REJECTED_FINAL`: a further `appeal_report` reverts with
   `[EXPECTED] only a rejected report can be appealed`, and a further
@@ -190,7 +198,8 @@ Program 1 now has no open reports (all four are settled). Call
 `close_program(1)` from the **owner** wallet.
 
 - Expected: returns `status` `CLOSED`, `refunded` is whatever is left
-  in the pool (`0` if the step-7 appeal triage paid the last 5 GEN).
+  in the pool (`5 GEN` after the step-7 appeal flow: pool 5 GEN, plus
+  the 10 GEN top-up, minus the 10 GEN appeal bounty).
 - Verify with `get_program(1)`: `status` is `CLOSED`,
   `pool_balance` is `0`.
 - Verify the **owner wallet balance** increased by the refunded amount.
