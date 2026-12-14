@@ -1,14 +1,27 @@
 # BugBountyTriage
 
 A reusable on-chain bug bounty program: a project owner funds a GEN
-pool, anyone submits a vulnerability report with a proof-of-concept
-page, validator consensus triages the report against that PoC and the
-program's earlier reports, and the pool pays a fixed bounty for the
-agreed severity — critical 10 GEN, high 5 GEN, medium 2 GEN, low
-0.5 GEN, info 0 GEN. Reports that duplicate an earlier one pay
-nothing; reports the pool cannot cover yet are recorded as approved
-and can be paid later once the pool is topped up; a rejected report
-can be appealed exactly once with a new PoC.
+pool, a reporter registers a commitment to a vulnerability report
+from their own wallet and then reveals it, validator consensus
+triages the report against its proof-of-concept page and the
+program's paid or approved reports, and the pool pays a fixed bounty
+for the agreed severity — critical 10 GEN, high 5 GEN, medium 2 GEN,
+low 0.5 GEN, info 0 GEN. Reports that duplicate a paid or approved
+one pay nothing; reports the pool cannot cover yet are recorded as
+approved and can be paid later once the pool is topped up; a rejected
+report can be appealed exactly once with a new PoC.
+
+Two payout-safety rules shape the flow. Eligibility is bound to the
+registered reporter identity, not to the report content: the
+commitment hashes the program, the reporter's address, the report
+fields, and a private salt, only that address can reveal against it,
+triage runs in registration order so a later copy cannot jump the
+queue, and the bounty always pays the registered reporter whoever
+triggers it. And an early premature or invalid submission can never
+block a later valid one: only `VALID_PAID` / `VALID_APPROVED`
+reports can be duplicated, so a rejected or pending report is never
+a duplicate target and the legitimate report can always be
+registered, evaluated, and paid afterwards.
 
 ## Why consensus is needed
 
@@ -16,8 +29,8 @@ The two sides of a bounty disagree by construction about severity —
 the reporter wants the highest band, the project owner the lowest —
 so neither side's word can settle it. Here the triage is produced by
 a leader and re-produced independently by every validator, each
-fetching the same PoC page and the same list of earlier reports in the
-program, and it is only written to state when validity, severity, and
+fetching the same PoC page and the same list of paid or approved
+reports in the program, and it is only written to state when validity, severity, and
 the duplicate link all match exactly. The bounty itself is a fixed
 table in the contract, computed by deterministic code from the agreed
 severity, so the model's job is only to judge the PoC — it never
@@ -29,23 +42,37 @@ decides who gets paid or how much.
   (payable, value must be greater than zero). Returns the program id.
 - `top_up_program` — add GEN to a program's pool (payable). Returns
   the program id with its new pool balance.
-- `submit_report` — submit a vulnerability report to an active
-  program: title, description, PoC URL, component. Returns the
-  report id; the report starts `SUBMITTED`.
+- `compute_commitment` — view that hashes a report (program,
+  reporter address, title, description, PoC URL, component, private
+  salt) into the commitment to register. Nothing is stored.
+- `register_report` — register that commitment to an active program
+  from the reporter's own wallet. The caller becomes the registered
+  reporter; the registration id fixes the triage queue position.
+- `submit_report` — reveal the registered report: registration id,
+  title, description, PoC URL, component, salt. Only the registered
+  reporter, only once, and only when the revealed fields reproduce
+  the commitment. Returns the report id; the report starts
+  `SUBMITTED`.
 - `triage_report` — run validator consensus on a submitted (or
   appealed) report and settle it: `VALID_PAID` when the bounty is
   covered, `VALID_APPROVED` when the pool is short,
   `REJECTED` / `REJECTED_FINAL` for invalid reports, `DUPLICATE` for
-  reports that repeat an earlier one.
+  reports that repeat a paid or approved one. Reverts (retryably)
+  while an earlier-registered report in the program is still
+  awaiting triage inside its 30-day priority window.
 - `pay_bounty` — pay an approved bounty once the pool can cover it.
-  Anyone may call it; the recorded bounty and the pool balance decide.
-- `appeal_report` — appeal a rejected report once, with a new PoC URL.
-  Only the reporter may appeal.
+  Anyone may call it; the money always goes to the registered
+  reporter.
+- `appeal_report` — appeal a rejected report once, with a new PoC URL,
+  inside a 30-day appeal window. Only the registered reporter may
+  appeal.
 - `close_program` — close a program and refund the remaining pool to
-  the owner. Only the owner, only while no report is still awaiting
-  triage.
-- Views: `get_program`, `get_report`, `list_programs`,
-  `list_reports`, `get_program_reports`, `bounty_table`, `stats`.
+  the owner. Only the owner, and only while no report is awaiting
+  triage, no approved bounty is unpaid, and no rejected report is
+  inside its appeal window.
+- Views: `compute_commitment`, `get_program`, `get_registration`,
+  `get_report`, `list_programs`, `list_reports`,
+  `get_program_reports`, `bounty_table`, `stats`.
 
 A valid report whose severity is `info` has a bounty of 0 GEN and
 settles as `VALID_PAID` with nothing to move. A report triaged while
@@ -59,21 +86,34 @@ either way.
 | Field | Type | Purpose |
 | --- | --- | --- |
 | `programs` | `TreeMap[u256, Program]` | Programs by id |
+| `registrations` | `TreeMap[u256, Registration]` | Reporter commitments by id |
 | `reports` | `TreeMap[u256, Report]` | Reports by id |
-| `program_ids` / `report_ids` | `DynArray[u256]` | Insertion order for listing and for scanning a program's reports |
-| `program_counter` / `report_counter` | `u256` | Monotonic ids |
+| `program_ids` / `registration_ids` / `report_ids` | `DynArray[u256]` | Insertion order for listing and for scanning a program's reports |
+| `program_counter` / `registration_counter` / `report_counter` | `u256` | Monotonic ids |
 
 `Program` stores the owner, name, description, pool balance, total
 paid so far, status (`ACTIVE` / `CLOSED`), and creation time.
-`Report` stores the program id, reporter, title, description,
-component, PoC URL, status, and the triage record: agreed validity,
-severity, duplicate link, bounty, confidence, rationale, appeal count,
-and the submitted/triaged timestamps.
+`Registration` stores the program id, the registered reporter (the
+authenticated caller of `register_report`), the commitment digest,
+the registration time, and the report it revealed into. `Report`
+stores the program id, registered reporter, registration id and
+time, title, description, component, PoC URL, status, and the triage
+record: agreed validity, severity, duplicate link, bounty,
+confidence, rationale, appeal count, and the submitted/triaged
+timestamps. The salt is never stored.
 
-Two rules shape the design. First, the bounty table is fixed in the
+Three rules shape the design. First, identity comes from
+registration, not content: a report exists only as the reveal of a
+commitment registered by its reporter, so copied details revealed
+from another address — or against the original registration — revert,
+and a copy registered later queues behind the original and is judged
+against it once paid or approved. Second, only paid or approved
+reports can be duplicated, so no premature, invalid, or pending
+submission can permanently block a legitimate report. Third, the
+bounty table is fixed in the
 contract, not per program: the owner funds the pool but cannot
 renegotiate the price of a severity after a report is in, and a
-severity always costs the program the same amount. Second, a bounty
+severity always costs the program the same amount. A bounty
 pays exactly once and only from its own program's pool — a report
 that the pool cannot cover is recorded as `VALID_APPROVED` with the
 bounty amount stored, so `pay_bounty` knows exactly what is owed once
@@ -88,9 +128,9 @@ model for one triage verdict with `gl.nondet.exec_prompt` and
 `gl.vm.run_nondet_unsafe(leader_fn, validator_fn)`.
 
 **The leader and the validator each do the whole job.** Both sides
-fetch the PoC page, read the report, and see the same list of earlier
-reports in the program (id, title, component — at most 20, in id
-order), then judge validity, severity, duplication, and confidence,
+fetch the PoC page, read the report, and see the same list of paid
+or approved reports in the program (id, title, component — the most
+recent 20, in id order), then judge validity, severity, duplication, and confidence,
 and compare in deterministic code.
 
 **Agreement is exact on the three fields that decide the outcome.**
@@ -102,7 +142,8 @@ same verdict without breaking consensus.
 
 **The verdict is validated before it can be agreed on.** An invalid
 report must have severity `info`; a duplicate report must link one of
-the earlier reports in the same program; any other report must have
+the paid or approved reports in the same program (a link to a
+rejected, pending, or duplicate report fails validation); any other report must have
 `duplicate_of` 0; validity, severity, and confidence must be inside
 their allowed bands. Any deviation fails with `[LLM_ERROR]`, so a
 model that cannot report a verdict in the required shape cannot lock
@@ -122,7 +163,7 @@ leader instead of locking bad state in.
 Storage is never read inside a nondet block: `triage_report` copies
 the report to memory with `gl.storage.copy_to_memory` first and hands
 the consensus round plain in-memory values, including the precomputed
-list of earlier reports. The leader and validator functions never
+list of paid or approved reports. The leader and validator functions never
 reference `self`.
 
 No `strict_eq` is used on any LLM output anywhere in the contract:
@@ -133,10 +174,10 @@ deterministic code.
 
 | Prefix | Meaning | Examples | Caller should |
 | --- | --- | --- | --- |
-| `[EXPECTED]` | Bad input or invalid state | Zero funding, empty title, non-http(s) PoC URL, unknown program or report id, triaging a settled report, appealing a report that is not rejected or already appealed, paying a report that is not approved, closing a program with reports still awaiting triage | Fix the input or the state; for an approved bounty, top up the pool first |
+| `[EXPECTED]` | Bad input or invalid state | Zero funding, empty title, non-http(s) PoC URL, short salt, malformed or already-registered commitment, revealing from a non-registered address or with fields that do not match the commitment, unknown program / registration / report id, triaging a settled report or one queued behind an earlier-registered pending report, appealing a report that is not rejected, already appealed, or past its appeal window, paying a report that is not approved, closing a program with reports awaiting triage, an approved unpaid bounty, or a live appeal window | Fix the input or the state; triage the earlier report first, top up the pool for an approved bounty, register a fresh report after a closed appeal window |
 | `[EXTERNAL]` | The outside world is at fault, deterministically | PoC URL returns 4xx or an empty body | Retry only if the page comes back; a dead PoC means the report cannot be triaged from this URL — appeal with a working one |
 | `[TRANSIENT]` | The outside world failed, possibly temporarily | PoC host returns 5xx or 429 | Retry later; nothing was written |
-| `[LLM_ERROR]` | The model answer was unusable | Non-JSON answer, a validity / severity / confidence outside the allowed bands, an invalid report whose severity is not info, a duplicate link to a report outside the program, a non-duplicate report with a duplicate link | Retry; the leader rotates, so a persistent failure means the PoC page is the problem |
+| `[LLM_ERROR]` | The model answer was unusable | Non-JSON answer, a validity / severity / confidence outside the allowed bands, an invalid report whose severity is not info, a duplicate link to a report that is not paid or approved in the program, a non-duplicate report with a duplicate link | Retry; the leader rotates, so a persistent failure means the PoC page is the problem |
 
 A failed `triage_report` writes nothing: the report stays `SUBMITTED`
 or `APPEALED` and the call can be retried.
@@ -147,24 +188,29 @@ or `APPEALED` and the call can be retried.
 | --- | --- | --- | --- |
 | `create_program` | write, payable | `name: str`, `description: str` | `{program_id, status, pool_balance}` |
 | `top_up_program` | write, payable | `program_id: u256` | `{program_id, status, pool_balance}` |
-| `submit_report` | write | `program_id: u256`, `title: str`, `description: str`, `poc_url: str`, `component: str` | `{report_id, status}` |
+| `register_report` | write | `program_id: u256`, `commitment: str` | `{registration_id, program_id, reporter, registered_at}` |
+| `submit_report` | write | `registration_id: u256`, `title: str`, `description: str`, `poc_url: str`, `component: str`, `salt: str` | `{report_id, program_id, registration_id, reporter, status}` |
 | `triage_report` | write | `report_id: u256` | `{report_id, status, validity, severity, bounty, duplicate_of}` |
 | `pay_bounty` | write | `report_id: u256` | `{report_id, status, bounty, paid_to}` |
 | `appeal_report` | write | `report_id: u256`, `new_poc_url: str` | `{report_id, status}` |
 | `close_program` | write | `program_id: u256` | `{program_id, status, refunded}` |
+| `compute_commitment` | view | `program_id: u256`, `reporter: Address`, `title: str`, `description: str`, `poc_url: str`, `component: str`, `salt: str` | `{commitment}` |
 | `get_program` | view | `program_id: u256` | Program dict |
+| `get_registration` | view | `registration_id: u256` | Registration dict |
 | `get_report` | view | `report_id: u256` | Report dict |
 | `list_programs` | view | — | `{programs: [...]}` |
 | `list_reports` | view | — | `{reports: [...]}` |
 | `get_program_reports` | view | `program_id: u256` | `{program_id, reports: [...]}` |
 | `bounty_table` | view | — | `{critical, high, medium, low, info, unit}` |
-| `stats` | view | — | `{programs, reports, open_reports, paid_reports, total_paid}` |
+| `stats` | view | — | `{programs, registrations, reports, open_reports, paid_reports, total_paid}` |
 
 Notes on arguments: numbers arrive from Studio's write form as JSON
 strings and are normalized with `int()` before any arithmetic (see
 `_as_u256` in the contract); program and report ids are `u256`. The
-PoC URL must start with `http://` or `https://`. Amounts are atto GEN
-(1 GEN = 10^18).
+PoC URL must start with `http://` or `https://`. The salt is 8–128
+characters with no whitespace; keep it private until reveal — losing
+it only means registering again, never losing the report. Amounts
+are atto GEN (1 GEN = 10^18).
 
 ## Deploying on StudioNet
 
@@ -195,14 +241,18 @@ genlayer deploy --contract contracts/BugBountyTriage.py
 ## Verifying after deploy
 
 Run each write method once on Studio and check the result against
-`DEPLOY_NOTES.md`. In short: create a 20 GEN program, submit the
-stored-XSS report and confirm triage pays 5 GEN, submit the SSRF
-report and confirm a 10 GEN payout, submit the invalid report and
-confirm rejection, appeal it with a new PoC and confirm the second
-triage pays, submit the duplicate report and confirm it links the
-first report and pays nothing, then check the small-pool path
-(`VALID_APPROVED` → top up → `pay_bounty`) and the close-and-refund
-path.
+`DEPLOY_NOTES.md`. In short: create a 20 GEN program; for each
+report, `compute_commitment` → `register_report` → `submit_report`
+(reveal) from the reporter wallet. Confirm the stored-XSS report
+pays 5 GEN, the SSRF report pays 10 GEN, the invalid report is
+rejected and its appeal with a new PoC pays on the second triage,
+and the duplicate report links the first report and pays nothing.
+Then check the two payout-safety demonstrations — a premature
+invalid submission followed by the legitimate report still being
+paid, and an impersonator with copied details being unable to reveal
+against the original registration, jump the triage queue, or collect
+the bounty — plus the small-pool path (`VALID_APPROVED` → top up →
+`pay_bounty`) and the close-and-refund path.
 
 ## Tests
 
@@ -220,14 +270,26 @@ info report settling with no payment, invalid → `REJECTED`, appeal
 with a new PoC → valid triage, second rejection after appeal →
 `REJECTED_FINAL`, appeal restricted to the reporter and to rejected
 reports, duplicate linking the original report and paying nothing,
+a premature invalid submission not blocking the later legitimate
+report (including a verdict linking the rejected report being
+refused), a finally-rejected report being resubmitted fresh and
+paid, an impersonator with copied details and salt being unable to
+reveal against the original registration, re-register its
+commitment, jump the triage queue, or collect the bounty, reveal
+requiring the exact committed fields exactly once, an impersonator
+triggering `pay_bounty` paying the registered reporter, the
+priority window expiring so a stale pending report cannot gate the
+queue forever,
 validator agreement and disagreement (severity, validity, duplicate
 link, via mock swapping between leader and replay), malformed model
 answers (`[LLM_ERROR]`: unknown duplicate link, invalid report with
 non-info severity, non-duplicate with a duplicate link, bad validity
 / severity / confidence, non-integer duplicate link), PoC fetch
 failures (`[EXTERNAL]` for 404, `[TRANSIENT]` for 503), double triage
-and unknown ids, closing blocked by open reports and the refund on
-close, and all views.
+and unknown ids, closing blocked by open reports, by an approved
+unpaid bounty, and during a live appeal window (then allowed after
+it, with the appeal itself closed), the refund on close, and all
+views.
 
 ```bash
 ./.venv/bin/python -m pytest tests/direct -q
@@ -236,22 +298,28 @@ close, and all views.
 
 ## Limitations
 
-- **Duplicate detection only sees the program's own reports.** The
-  model compares a report against earlier reports in the same program
-  only (at most 20, id order). The same bug reported to two different
-  programs is not linked, and a program with more than 20 earlier
-  reports only shows the first 20 to the model.
+- **Duplicate detection only sees the program's own paid or approved
+  reports.** The model compares a report against the most recent 20
+  `VALID_PAID` / `VALID_APPROVED` reports in the same program only.
+  The same bug reported to two different programs is not linked, and
+  a duplicate of a paid report older than the most recent 20 may not
+  be linked. Rejected and pending reports are deliberately never
+  duplicate targets, so they cannot block a legitimate report.
 - **The PoC page must carry the evidence early.** The judge reads at
   most the first 12,000 characters of the PoC page, so a PoC that
   buries the reproduction steps deep in markup (or behind scripts
   that never render server-side) cannot be triaged. Short markdown
   write-ups work best; the four files in `examples/` are written for
   exactly this shape.
-- **Closing with an approved-but-unpaid bounty strands it.** `close_program`
-  only blocks on reports still awaiting triage (`SUBMITTED` /
-  `APPEALED`). A `VALID_APPROVED` report in a closed program can no
-  longer be paid, because the pool has been refunded — close only when
-  the owner accepts that, or pay the approved bounties first.
+- **Triage is a queue, and queues wait.** A report cannot be triaged
+  while an earlier-registered report in the same program is pending
+  inside its 30-day priority window, even if the two are unrelated
+  bugs. Anyone may triage the earlier report to clear the queue, and
+  a pending report older than the window stops gating it.
+- **The salt is the reporter's to keep.** A registration whose salt
+  is lost cannot be revealed; the reporter registers a fresh
+  commitment instead (with a later queue position). Nothing is paid
+  or blocked by the abandoned registration.
 - **The pool is the only source of funds.** A bounty is paid from the
   program's pool and nothing else; the contract never mints GEN and
   never pulls funds from anywhere else. A program whose pool runs dry

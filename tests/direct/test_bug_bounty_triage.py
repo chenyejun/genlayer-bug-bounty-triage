@@ -114,10 +114,33 @@ def _create_program(contract, vm, owner, value=20 * ONE_GEN, name="Web bounty", 
     return program_id
 
 
-def _submit(contract, vm, reporter, program_id, url=URL_XSS, title="Stored XSS in comments", component="web-frontend"):
+_salt_counter = [0]
+
+
+def _next_salt():
+    _salt_counter[0] += 1
+    return "test-salt-%d" % _salt_counter[0]
+
+
+def _register(contract, vm, reporter, program_id, url, title, component, description, salt):
+    """Commit to a report from the reporter's own address."""
+    commitment = contract.compute_commitment(
+        program_id, reporter, title, description, url, component, salt
+    )["commitment"]
+    vm.sender = reporter
+    return contract.register_report(program_id, commitment)["registration_id"]
+
+
+def _submit(contract, vm, reporter, program_id, url=URL_XSS, title="Stored XSS in comments", component="web-frontend", description="See the PoC page for reproduction steps.", salt=None):
+    """Register a commitment, then reveal the report against it."""
+    if salt is None:
+        salt = _next_salt()
+    registration_id = _register(
+        contract, vm, reporter, program_id, url, title, component, description, salt
+    )
     vm.sender = reporter
     return contract.submit_report(
-        program_id, title, "See the PoC page for reproduction steps.", url, component
+        registration_id, title, description, url, component, salt
     )["report_id"]
 
 
@@ -239,6 +262,13 @@ def test_submit_report_stores_report():
         report = contract.get_report(1)
         assert report["program_id"] == 1
         assert report["reporter"] == to_hex(reporter)
+        assert report["registration_id"] == 1
+        assert report["registered_at"] > 0
+        registration = contract.get_registration(1)
+        assert registration["program_id"] == 1
+        assert registration["reporter"] == to_hex(reporter)
+        assert len(registration["commitment"]) == 64
+        assert registration["report_id"] == 1
         assert report["title"] == "Stored XSS in comments"
         assert report["component"] == "web-frontend"
         assert report["poc_url"] == URL_XSS
@@ -257,13 +287,22 @@ def test_submit_report_rejects_bad_url_and_empty_fields():
         contract, owner, reporter, stranger = _deploy(vm)
         _create_program(contract, vm, owner)
 
-        vm.sender = reporter
+        # Field validation happens when the commitment is computed,
+        # before anything is registered.
         with vm.expect_revert("[EXPECTED] PoC URL must start with http:// or https://"):
-            contract.submit_report(1, "XSS", "desc", "ftp://example.org/poc.md", "web-frontend")
+            contract.compute_commitment(1, reporter, "XSS", "desc", "ftp://example.org/poc.md", "web-frontend", "salt-1234")
         with vm.expect_revert("[EXPECTED]"):
-            contract.submit_report(1, "   ", "desc", URL_XSS, "web-frontend")
+            contract.compute_commitment(1, reporter, "   ", "desc", URL_XSS, "web-frontend", "salt-1234")
         with vm.expect_revert("[EXPECTED]"):
-            contract.submit_report(1, "XSS", "desc", URL_XSS, "   ")
+            contract.compute_commitment(1, reporter, "XSS", "desc", URL_XSS, "   ", "salt-1234")
+        with vm.expect_revert("[EXPECTED] salt must be"):
+            contract.compute_commitment(1, reporter, "XSS", "desc", URL_XSS, "web-frontend", "short")
+
+        # A malformed commitment cannot be registered.
+        vm.sender = reporter
+        with vm.expect_revert("[EXPECTED] commitment must be a 64-character hex"):
+            contract.register_report(1, "not-a-digest")
+        assert contract.stats()["registrations"] == 0
 
 
 def test_submit_report_rejects_unknown_and_closed_program():
@@ -272,15 +311,31 @@ def test_submit_report_rejects_unknown_and_closed_program():
         contract, owner, reporter, stranger = _deploy(vm)
         _create_program(contract, vm, owner)
 
+        # Registering against an unknown program reverts.
+        commitment = contract.compute_commitment(
+            999, reporter, "XSS", "desc", URL_XSS, "web-frontend", "salt-1234"
+        )["commitment"]
         vm.sender = reporter
         with vm.expect_revert("[EXPECTED] program does not exist"):
-            contract.submit_report(999, "XSS", "desc", URL_XSS, "web-frontend")
+            contract.register_report(999, commitment)
 
+        # Register while active, then the owner closes (no reports
+        # yet): the reveal and any new registration both revert.
+        registration_id = _register(
+            contract, vm, reporter, 1, URL_XSS, "Stored XSS in comments",
+            "web-frontend", "See the PoC page for reproduction steps.", "salt-1234",
+        )
         vm.sender = owner
         contract.close_program(1)
         vm.sender = reporter
         with vm.expect_revert("[EXPECTED] program is not active"):
-            contract.submit_report(1, "XSS", "desc", URL_XSS, "web-frontend")
+            contract.submit_report(
+                registration_id, "Stored XSS in comments",
+                "See the PoC page for reproduction steps.", URL_XSS,
+                "web-frontend", "salt-1234",
+            )
+        with vm.expect_revert("[EXPECTED] program is not active"):
+            contract.register_report(1, "a" * 64)
 
 
 # -- triage: valid reports -----------------------------------------------
@@ -691,6 +746,225 @@ def test_triage_twice_and_unknown_ids_rejected():
             contract.pay_bounty(1)
 
 
+# -- payout safety: premature submissions and impersonation ---------------
+
+
+def test_premature_invalid_submission_does_not_block_valid_reporter():
+    """An early invalid report about the same bug must not make the
+    later legitimate report a duplicate: only paid or approved
+    reports can be duplicated."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+
+        # A premature, invalid version of the same report lands first
+        # and is rejected.
+        _submit(contract, vm, stranger, 1, url=URL_INVALID, title="Stored XSS in comments", component="web-frontend")
+        _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
+        result = _triage(vm, contract, 1)
+        assert result["status"] == "REJECTED"
+        assert contract.get_program(1)["pool_balance"] == 20 * ONE_GEN
+
+        # The legitimate reporter registers and reveals the real
+        # report afterwards.
+        _submit(contract, vm, reporter, 1)
+
+        # Even a verdict trying to link it to the rejected report is
+        # refused: a rejected report is not a duplicate target, and
+        # the failed round writes nothing.
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("duplicate", "high", duplicate_of=1))
+        with vm.expect_revert("[LLM_ERROR] a duplicate report must link a paid or approved report"):
+            _triage(vm, contract, 2)
+        assert contract.get_report(2)["status"] == "SUBMITTED"
+
+        # Judged on its own evidence, the valid report is paid.
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("valid", "high"))
+        result = _triage(vm, contract, 2)
+
+        assert result["status"] == "VALID_PAID"
+        assert result["bounty"] == 5 * ONE_GEN
+        assert result["duplicate_of"] == 0
+        report = contract.get_report(2)
+        assert report["reporter"] == to_hex(reporter)
+        assert report["status"] == "VALID_PAID"
+        assert contract.get_program(1)["pool_balance"] == 15 * ONE_GEN
+        assert contract.get_program(1)["total_paid"] == 5 * ONE_GEN
+
+
+def test_rejected_final_report_can_be_resubmitted_fresh_and_paid():
+    """Even the reporter's own finally-rejected attempt does not
+    block a fresh registration of the legitimate report."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+
+        # Premature attempt: rejected, appealed with weak evidence,
+        # rejected for good.
+        _submit(contract, vm, reporter, 1, url=URL_INVALID, title="Stored XSS in comments", component="web-frontend")
+        _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
+        _triage(vm, contract, 1)
+        vm.sender = reporter
+        contract.appeal_report(1, URL_INVALID)
+        _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
+        result = _triage(vm, contract, 1)
+        assert result["status"] == "REJECTED_FINAL"
+
+        # A fresh registration with the real PoC is evaluated and
+        # paid; the finally-rejected report is not a duplicate target.
+        _submit(contract, vm, reporter, 1)
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("valid", "high"))
+        result = _triage(vm, contract, 2)
+
+        assert result["status"] == "VALID_PAID"
+        assert result["bounty"] == 5 * ONE_GEN
+        assert contract.get_program(1)["pool_balance"] == 15 * ONE_GEN
+
+
+def test_impersonator_with_copied_details_cannot_get_paid():
+    """Copied report details buy nothing: the impersonator cannot
+    reveal against the original registration, cannot jump the triage
+    queue, and is a duplicate once the original is paid."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+
+        # The real reporter commits, then reveals.
+        title = "Stored XSS in comments"
+        description = "See the PoC page for reproduction steps."
+        salt = "reporter-secret-1"
+        registration_id = _register(
+            contract, vm, reporter, 1, URL_XSS, title, "web-frontend", description, salt
+        )
+
+        # The impersonator copies every detail, salt included, and
+        # tries to reveal against the original registration.
+        vm.sender = stranger
+        with vm.expect_revert("[EXPECTED] only the registered reporter can reveal this report"):
+            contract.submit_report(registration_id, title, description, URL_XSS, "web-frontend", salt)
+
+        # The impersonator also cannot re-register the copied
+        # commitment under their own address.
+        copied_commitment = contract.get_registration(registration_id)["commitment"]
+        with vm.expect_revert("[EXPECTED] commitment is already registered in this program"):
+            contract.register_report(1, copied_commitment)
+
+        # The real reporter reveals; the impersonator registers and
+        # reveals an exact copy under their own identity.
+        vm.sender = reporter
+        contract.submit_report(registration_id, title, description, URL_XSS, "web-frontend", salt)
+        _submit(contract, vm, stranger, 1, description=description, salt="impersonator-salt-1")
+
+        # The copy cannot be rushed through triage ahead of the
+        # earlier-registered original.
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("valid", "high"))
+        with vm.expect_revert("[EXPECTED] an earlier-registered report in this program is awaiting triage"):
+            _triage(vm, contract, 2)
+        assert contract.get_report(2)["status"] == "SUBMITTED"
+
+        # The original is triaged and paid to the registered reporter.
+        result = _triage(vm, contract, 1)
+        assert result["status"] == "VALID_PAID"
+        assert result["bounty"] == 5 * ONE_GEN
+        assert contract.get_report(1)["reporter"] == to_hex(reporter)
+        assert contract.get_program(1)["pool_balance"] == 15 * ONE_GEN
+
+        # The copy is now judged against the paid original and pays
+        # the impersonator nothing.
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("duplicate", "high", duplicate_of=1))
+        result = _triage(vm, contract, 2)
+        assert result["status"] == "DUPLICATE"
+        assert result["duplicate_of"] == 1
+        assert result["bounty"] == 0
+        assert contract.get_program(1)["pool_balance"] == 15 * ONE_GEN
+        assert contract.get_program(1)["total_paid"] == 5 * ONE_GEN
+        with vm.expect_revert("[EXPECTED] report does not have an approved unpaid bounty"):
+            contract.pay_bounty(2)
+
+
+def test_reveal_must_match_commitment_and_registration_reveals_once():
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+
+        title = "Stored XSS in comments"
+        description = "See the PoC page for reproduction steps."
+        registration_id = _register(
+            contract, vm, reporter, 1, URL_XSS, title, "web-frontend", description, "reporter-secret-1"
+        )
+
+        # Wrong salt or tampered fields do not match the commitment,
+        # and the failed reveals consume nothing.
+        vm.sender = reporter
+        with vm.expect_revert("[EXPECTED] revealed report does not match the registered commitment"):
+            contract.submit_report(registration_id, title, description, URL_XSS, "web-frontend", "wrong-salt-99")
+        with vm.expect_revert("[EXPECTED] revealed report does not match the registered commitment"):
+            contract.submit_report(registration_id, "Stored XSS in profiles", description, URL_XSS, "web-frontend", "reporter-secret-1")
+        assert contract.get_registration(registration_id)["report_id"] == 0
+        assert contract.stats()["reports"] == 0
+
+        # The correct reveal works, exactly once.
+        result = contract.submit_report(
+            registration_id, title, description, URL_XSS, "web-frontend", "reporter-secret-1"
+        )
+        assert result["report_id"] == 1
+        assert result["reporter"] == to_hex(reporter)
+        with vm.expect_revert("[EXPECTED] registration has already been revealed"):
+            contract.submit_report(
+                registration_id, title, description, URL_XSS, "web-frontend", "reporter-secret-1"
+            )
+
+
+def test_impersonator_triggering_pay_bounty_pays_registered_reporter():
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner, value=2 * ONE_GEN)
+        _submit(contract, vm, reporter, 1, url=URL_SSRF, title="SSRF in avatar fetch", component="image-service")
+        _mock_triage(vm, URL_SSRF, PAGE_SSRF, _triage_answer("valid", "critical"))
+        result = _triage(vm, contract, 1)
+        assert result["status"] == "VALID_APPROVED"
+
+        # The impersonator tops up and triggers payment; the bounty
+        # still goes to the registered reporter, not the caller.
+        vm.sender = stranger
+        vm.value = 10 * ONE_GEN
+        contract.top_up_program(1)
+        vm.value = 0
+        paid = contract.pay_bounty(1)
+
+        assert paid["status"] == "VALID_PAID"
+        assert paid["paid_to"] == to_hex(reporter)
+        assert paid["paid_to"] != to_hex(stranger)
+
+
+def test_priority_window_expiry_lets_later_report_proceed():
+    """A stale pending report stops gating the queue after the
+    priority window, so triage can never be blocked forever."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+        _submit(contract, vm, stranger, 1, url=URL_INVALID, title="Search reflects my query", component="web-frontend")
+        _submit(contract, vm, reporter, 1)
+
+        # Inside the window the later report queues behind the
+        # earlier one.
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("valid", "high"))
+        with vm.expect_revert("[EXPECTED] an earlier-registered report in this program is awaiting triage"):
+            _triage(vm, contract, 2)
+
+        # After the window the legitimate report proceeds and is paid.
+        vm.warp("2026-12-31T00:00:01Z")
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("valid", "high"))
+        result = _triage(vm, contract, 2)
+        assert result["status"] == "VALID_PAID"
+        assert result["bounty"] == 5 * ONE_GEN
+
+
 # -- closing -------------------------------------------------------------
 
 
@@ -731,6 +1005,63 @@ def test_close_program_only_by_owner_and_only_once():
         contract.close_program(1)
         with vm.expect_revert("[EXPECTED] program is not active"):
             contract.close_program(1)
+
+
+def test_close_blocked_by_approved_unpaid_bounty():
+    """Closing cannot strand an approved bounty by refunding the
+    pool before it is paid."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner, value=2 * ONE_GEN)
+        _submit(contract, vm, reporter, 1, url=URL_SSRF, title="SSRF in avatar fetch", component="image-service")
+        _mock_triage(vm, URL_SSRF, PAGE_SSRF, _triage_answer("valid", "critical"))
+        result = _triage(vm, contract, 1)
+        assert result["status"] == "VALID_APPROVED"
+
+        vm.sender = owner
+        with vm.expect_revert("[EXPECTED] program still has an approved unpaid bounty"):
+            contract.close_program(1)
+        assert contract.get_program(1)["status"] == "ACTIVE"
+        assert contract.get_program(1)["pool_balance"] == 2 * ONE_GEN
+
+        # Top up, pay the reporter, and only then close.
+        vm.value = 10 * ONE_GEN
+        contract.top_up_program(1)
+        vm.value = 0
+        paid = contract.pay_bounty(1)
+        assert paid["paid_to"] == to_hex(reporter)
+        result = contract.close_program(1)
+        assert result["status"] == "CLOSED"
+        assert result["refunded"] == 2 * ONE_GEN
+
+
+def test_close_blocked_during_appeal_window_then_allowed():
+    """Closing cannot cut off a live appeal; after the window the
+    appeal is closed and the program can close."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+        _submit(contract, vm, reporter, 1, url=URL_INVALID, title="Search reflects my query", component="web-frontend")
+        _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
+        _triage(vm, contract, 1)
+        assert contract.get_report(1)["status"] == "REJECTED"
+
+        vm.sender = owner
+        with vm.expect_revert("[EXPECTED] program still has a report inside its appeal window"):
+            contract.close_program(1)
+
+        # After the appeal window the appeal itself is closed (a
+        # fresh report is the way back in) and closing succeeds.
+        vm.warp("2026-12-31T00:00:01Z")
+        vm.sender = reporter
+        with vm.expect_revert("[EXPECTED] the appeal window for this report has closed"):
+            contract.appeal_report(1, URL_XSS)
+        vm.sender = owner
+        result = contract.close_program(1)
+        assert result["status"] == "CLOSED"
+        assert result["refunded"] == 20 * ONE_GEN
 
 
 # -- views ---------------------------------------------------------------
@@ -777,6 +1108,7 @@ def test_views_and_stats():
 
         stats = contract.stats()
         assert stats["programs"] == 2
+        assert stats["registrations"] == 3
         assert stats["reports"] == 3
         assert stats["open_reports"] == 2
         assert stats["paid_reports"] == 1

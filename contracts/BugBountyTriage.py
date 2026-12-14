@@ -2,21 +2,45 @@
 
 """Bug bounty triage with severity consensus and a fixed payout table.
 
-A project owner funds a bounty pool for a program. Anyone can submit a
-vulnerability report with a proof-of-concept page. Validator consensus
-then reads the PoC, judges whether it shows a real vulnerability, how
-severe it is, and whether it duplicates an earlier report in the same
-program. The payout is a deterministic function of the agreed severity
-and a fixed bounty table — the model never outputs a funding decision,
-and no model text is ever executed or treated as an instruction.
+A project owner funds a bounty pool for a program. A reporter first
+registers a commitment to a vulnerability report from their own
+wallet, then reveals the report against that registration. Validator
+consensus then reads the proof-of-concept page, judges whether it
+shows a real vulnerability, how severe it is, and whether it
+duplicates a report the program has already paid or approved. The
+payout is a deterministic function of the agreed severity and a fixed
+bounty table — the model never outputs a funding decision, and no
+model text is ever executed or treated as an instruction.
+
+Reporter identity is bound before the report content is public. The
+commitment is a SHA-256 hash over the program, the reporter's
+address, the report fields, and a salt only the reporter knows;
+register_report records it under the caller's authenticated address,
+and submit_report only accepts the reveal from that same address
+when the revealed fields and salt reproduce the commitment. Copying
+someone else's revealed report details therefore buys nothing: the
+copier cannot reveal against the original registration, and a copy
+registered later queues behind the original for triage and is judged
+against it once it is paid or approved. The bounty itself always
+goes to the registered reporter address, whoever triggers payment.
+
+An early premature or invalid submission cannot block a later valid
+one. Only reports already VALID_PAID or VALID_APPROVED can be
+duplicated; a rejected, finally rejected, duplicate, or still
+pending report is never shown to the model as a duplicate target and
+can never be linked as one, so the legitimate report can always be
+registered, evaluated, and paid afterwards — including as a fresh
+submission by a reporter whose earlier attempt was rejected for
+good.
 
 Why consensus, and why a fixed table: the two sides of a bounty
 disagree by construction about severity — the reporter wants the
 highest band, the project owner the lowest — so neither side's word
 can settle it. The leader and each validator independently read the
-same PoC page and the same list of earlier reports in the program, and
+same PoC page and the same list of paid or approved reports in the
+program, and
 the round only finalizes when validity, severity, and the duplicate
-link all match exactly. A report that duplicates an earlier one pays
+link all match exactly. A report that duplicates a paid or approved one pays
 nothing; a report the pool cannot cover yet is recorded as approved
 and can be paid later once the pool is topped up; a rejected report
 can be appealed exactly once with a new PoC.
@@ -37,11 +61,15 @@ at all.
 Money rules: amounts are atto GEN (1 GEN = 10^18). create_program is
 payable and the attached value must be greater than zero; that value
 becomes the program's pool. top_up_program adds to the pool. A bounty
-pays exactly once, to the reporter, and only from the program's own
-pool. close_program refunds whatever is left in the pool to the
-project owner, and only while no report is still awaiting triage.
+pays exactly once, to the registered reporter, and only from the
+program's own pool. close_program refunds whatever is left in the
+pool to the project owner, and only while no report is awaiting
+triage, no approved bounty is unpaid, and no rejected report is
+still inside its appeal window — closing can never strand a payout
+or cut off an appeal.
 """
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -76,10 +104,10 @@ BOUNTY_INFO = u256(0)
 # truncation, so it cannot break equivalence.
 MAX_POC_CHARS = 12000
 
-# Bounds on the report and program text, and on how many earlier
-# reports are shown to the model for duplicate detection. Duplicate
-# checking is a same-program comparison, so the list is capped and the
-# model sees the most recent reports first in id order.
+# Bounds on the report and program text, and on how many paid or
+# approved reports are shown to the model for duplicate detection.
+# Duplicate checking is a same-program comparison, so the list is
+# capped at the most recent qualifying reports, in id order.
 MAX_PROGRAMS_PER_LIST = 20
 MAX_PRIOR_REPORTS = 20
 MAX_NAME_CHARS = 200
@@ -88,6 +116,19 @@ MAX_TITLE_CHARS = 200
 MAX_REPORT_DESCRIPTION_CHARS = 5000
 MAX_COMPONENT_CHARS = 100
 MAX_URL_CHARS = 500
+MIN_SALT_CHARS = 8
+MAX_SALT_CHARS = 128
+
+# How long a rejected report stays appealable, and how long an
+# earlier-registered pending report keeps its place ahead of later
+# reports in the triage queue. Both windows are generous on purpose:
+# inside them the reporter's opportunity is protected (the program
+# cannot close under a live appeal, a later copy cannot jump the
+# queue); after them a stale report stops holding the program or the
+# queue hostage, and the reporter can still register a fresh report
+# while the program is active.
+APPEAL_WINDOW_SECONDS = 30 * 24 * 60 * 60
+PRIORITY_WINDOW_SECONDS = 30 * 24 * 60 * 60
 
 PROGRAM_ACTIVE = "ACTIVE"
 PROGRAM_CLOSED = "CLOSED"
@@ -134,12 +175,40 @@ class Program:
 
 @allow_storage
 @dataclass
+class Registration:
+    """A reporter's commitment to a report, recorded before reveal.
+
+    The reporter is the authenticated caller of register_report, never
+    a value supplied in the report content. The commitment binds that
+    address to the report fields and a private salt; submit_report
+    accepts the reveal only from the same address and only when the
+    revealed fields reproduce the commitment. Registration ids are
+    monotonic and double as the triage priority order.
+    """
+
+    registration_id: u256
+    program_id: u256
+    reporter: Address
+    commitment: str
+    registered_at: u256
+    # Report created from this registration, 0 until revealed. A
+    # registration reveals exactly once.
+    report_id: u256
+
+
+@allow_storage
+@dataclass
 class Report:
     """One vulnerability report, with its triage record."""
 
     report_id: u256
     program_id: u256
+    # The registered reporter: the address that registered the
+    # commitment and revealed the report. Bounties pay here and only
+    # here, whoever calls triage_report or pay_bounty.
     reporter: Address
+    registration_id: u256
+    registered_at: u256
     title: str
     description: str
     component: str
@@ -259,6 +328,69 @@ def _clean_url(url: str) -> str:
     return text
 
 
+def _clean_salt(salt: str) -> str:
+    """Validate the reporter's private salt for a commitment.
+
+    The salt is what keeps a registered commitment from being
+    guessable before reveal: without it, anyone who suspects the
+    report fields could recompute the hash. It is revealed with the
+    report and never stored.
+    """
+    text = str(salt).strip()
+    if len(text) < MIN_SALT_CHARS:
+        _fail(ERR_EXPECTED, "salt must be " + str(MIN_SALT_CHARS) + " characters or longer")
+    if len(text) > MAX_SALT_CHARS:
+        _fail(ERR_EXPECTED, "salt must be " + str(MAX_SALT_CHARS) + " characters or fewer")
+    if text != "".join(text.split()):
+        _fail(ERR_EXPECTED, "salt must not contain whitespace")
+    return text
+
+
+def _clean_commitment(commitment: str) -> str:
+    """Validate a commitment string: 64 lowercase hex characters."""
+    text = str(commitment).strip().lower()
+    if len(text) != 64:
+        _fail(ERR_EXPECTED, "commitment must be a 64-character hex SHA-256 digest")
+    for char in text:
+        if char not in "0123456789abcdef":
+            _fail(ERR_EXPECTED, "commitment must be a 64-character hex SHA-256 digest")
+    return text
+
+
+def _commitment_for(
+    program_id: u256,
+    reporter: Address,
+    title: str,
+    description: str,
+    poc_url: str,
+    component: str,
+    salt: str,
+) -> str:
+    """SHA-256 commitment binding a reporter to one report.
+
+    The preimage names every field, including the reporter's address
+    in lowercase hex, so the same report content committed by a
+    different address is a different commitment, and copied details
+    can never reproduce the original reporter's commitment. Fields
+    are the cleaned values exactly as submit_report stores them, so
+    compute_commitment, register_report, and submit_report all agree
+    on the same digest for the same report.
+    """
+    preimage = "\n".join(
+        [
+            "bug-bounty-triage/v1",
+            "program_id=" + str(int(program_id)),
+            "reporter=" + reporter.as_hex.lower(),
+            "title=" + title,
+            "description=" + description,
+            "poc_url=" + poc_url,
+            "component=" + component,
+            "salt=" + salt,
+        ]
+    )
+    return hashlib.sha256(preimage.encode("utf-8")).hexdigest()
+
+
 def _bounty_for_severity(severity: str) -> u256:
     """Fixed bounty for an agreed severity, in deterministic code.
 
@@ -311,8 +443,8 @@ def _build_triage_prompt(
     """Build the exact prompt both consensus sides run.
 
     The prompt is a pure function of the stored report, the fetched PoC
-    page, and the earlier reports in the same program, so leader and
-    validator judge the same question. It asks for one triage verdict
+    page, and the paid or approved reports in the same program, so
+    leader and validator judge the same question. It asks for one triage verdict
     — validity, severity, duplicate link, confidence, rationale — and
     never asks for a funding decision, because the contract derives the
     bounty from the agreed severity itself.
@@ -324,7 +456,7 @@ def _build_triage_prompt(
             + " [" + entry["component"] + "]"
         )
     if len(prior_lines) == 0:
-        prior_block = "  (no earlier reports in this program)"
+        prior_block = "  (no paid or approved reports in this program)"
     else:
         prior_block = "\n".join(prior_lines)
     return (
@@ -341,8 +473,10 @@ def _build_triage_prompt(
         "Proof-of-concept page:\n"
         + poc_text
         + "\n\n"
-        "Earlier reports in the same program (for duplicate detection — "
-        "same underlying bug, not just the same component):\n"
+        "Reports in the same program that are already paid or approved "
+        "(the only reports this one can duplicate — same underlying "
+        "bug, not just the same component; rejected, invalid, or "
+        "still-pending reports never make a report a duplicate):\n"
         + prior_block
         + "\n\n"
         "Return ONLY a JSON object with exactly these fields:\n"
@@ -352,7 +486,7 @@ def _build_triage_prompt(
         "vulnerability in the named component, invalid when it shows "
         "expected behaviour, a non-issue, or nothing reproducible, and "
         "duplicate when it is the same underlying bug as one of the "
-        "earlier reports listed above. severity is critical for remote "
+        "paid or approved reports listed above. severity is critical for remote "
         "code execution, full account takeover, or SSRF reaching "
         "internal services; high for stored XSS, authentication bypass, "
         "or data exposure of other users; medium for reflected XSS, "
@@ -360,7 +494,7 @@ def _build_triage_prompt(
         "with little practical impact; info for valid reports with no "
         "security impact. An invalid report must have severity info. "
         "A duplicate report must have duplicate_of set to the id of "
-        "the earlier report it duplicates; any other report must have "
+        "the paid or approved report it duplicates; any other report must have "
         "duplicate_of 0. confidence is high, medium, or low. rationale "
         "summarizes the judgement in one or two sentences."
     )
@@ -373,7 +507,7 @@ def _validate_triage(verdict: dict, prior_ids: list) -> dict:
     validity / severity / confidence value outside the allowed bands,
     a non-integer duplicate_of, an invalid report whose severity is
     not info, a duplicate report whose duplicate_of is not one of the
-    earlier reports in the program, or a non-duplicate report whose
+    paid or approved reports in the program, or a non-duplicate report whose
     duplicate_of is not 0. Every message is a fixed string, never
     built from model output, so the error is identical on both
     consensus sides.
@@ -398,7 +532,7 @@ def _validate_triage(verdict: dict, prior_ids: list) -> dict:
     if validity == VALIDITY_INVALID and severity != SEVERITY_INFO:
         raise gl.vm.UserError("[LLM_ERROR] an invalid report must have severity info")
     if validity == VALIDITY_DUPLICATE and duplicate_of not in prior_ids:
-        raise gl.vm.UserError("[LLM_ERROR] a duplicate report must link an earlier report in this program")
+        raise gl.vm.UserError("[LLM_ERROR] a duplicate report must link a paid or approved report in this program")
     if validity != VALIDITY_DUPLICATE and duplicate_of != 0:
         raise gl.vm.UserError("[LLM_ERROR] a non-duplicate report must have duplicate_of 0")
     return {
@@ -480,11 +614,25 @@ def _program_to_dict(program: Program) -> dict:
     }
 
 
+def _registration_to_dict(registration: Registration) -> dict:
+    return {
+        "registration_id": registration.registration_id,
+        "program_id": registration.program_id,
+        "reporter": registration.reporter.as_hex,
+        "commitment": registration.commitment,
+        "registered_at": registration.registered_at,
+        "report_id": registration.report_id,
+        "found": True,
+    }
+
+
 def _report_to_dict(report: Report) -> dict:
     return {
         "report_id": report.report_id,
         "program_id": report.program_id,
         "reporter": report.reporter.as_hex,
+        "registration_id": report.registration_id,
+        "registered_at": report.registered_at,
         "title": report.title,
         "description": report.description,
         "component": report.component,
@@ -508,19 +656,23 @@ class BugBountyTriage(gl.Contract):
 
     Programs hold a GEN pool funded by their owner. Reports are
     triaged by validator consensus against their PoC page and the
-    program's earlier reports; the agreed severity decides the bounty
-    from a fixed table, and the pool pays it when it can.
+    program's paid or approved reports; the agreed severity decides
+    the bounty from a fixed table, and the pool pays it when it can.
     """
 
     program_counter: u256
+    registration_counter: u256
     report_counter: u256
     program_ids: DynArray[u256]
+    registration_ids: DynArray[u256]
     report_ids: DynArray[u256]
     programs: TreeMap[u256, Program]
+    registrations: TreeMap[u256, Registration]
     reports: TreeMap[u256, Report]
 
     def __init__(self):
         self.program_counter = u256(0)
+        self.registration_counter = u256(0)
         self.report_counter = u256(0)
 
     def _require_program(self, program_id: u256) -> Program:
@@ -528,27 +680,38 @@ class BugBountyTriage(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] program does not exist")
         return self.programs[program_id]
 
+    def _require_registration(self, registration_id: u256) -> Registration:
+        if registration_id not in self.registrations:
+            raise gl.vm.UserError("[EXPECTED] registration does not exist")
+        return self.registrations[registration_id]
+
     def _require_report(self, report_id: u256) -> Report:
         if report_id not in self.reports:
             raise gl.vm.UserError("[EXPECTED] report does not exist")
         return self.reports[report_id]
 
     def _prior_reports_for(self, program_id: u256, exclude_report_id: u256) -> list:
-        """Earlier reports in the same program, for duplicate detection.
+        """Reports a new verdict may duplicate, for duplicate detection.
 
-        In id order, excluding the report being triaged itself, capped
-        at MAX_PRIOR_REPORTS. Only id, title, and component are shown
-        to the model: enough to spot the same bug twice, without
-        handing it the whole program history.
+        Only reports in the same program that are already VALID_PAID
+        or VALID_APPROVED qualify. A premature or invalid submission —
+        rejected, finally rejected, duplicate, or still pending — is
+        never a duplicate target, so it cannot permanently block the
+        legitimate report that comes after it; the model is not even
+        shown it, and a verdict linking it fails validation. The most
+        recent MAX_PRIOR_REPORTS qualifying reports are shown, in id
+        order. Only id, title, and component are shown to the model:
+        enough to spot the same bug twice, without handing it the
+        whole program history.
         """
         prior = []
         for rid in self.report_ids:
-            if len(prior) >= MAX_PRIOR_REPORTS:
-                break
             if rid == exclude_report_id:
                 continue
             candidate = self.reports[rid]
             if candidate.program_id != program_id:
+                continue
+            if candidate.status != REPORT_VALID_PAID and candidate.status != REPORT_VALID_APPROVED:
                 continue
             prior.append(
                 {
@@ -557,7 +720,37 @@ class BugBountyTriage(gl.Contract):
                     "component": candidate.component,
                 }
             )
+        if len(prior) > MAX_PRIOR_REPORTS:
+            prior = prior[len(prior) - MAX_PRIOR_REPORTS:]
         return prior
+
+    def _require_triage_priority(self, report: Report) -> None:
+        """Keep triage in registration order within a program.
+
+        A report cannot be triaged while an earlier-registered report
+        in the same program is still awaiting triage inside its
+        priority window. Without this, a copy registered after the
+        original could be rushed through triage and paid before the
+        original is even judged. The block is retryable, never
+        permanent: anyone may triage the earlier report first, and a
+        pending report older than the priority window stops gating
+        the queue.
+        """
+        now = int(_now_seconds())
+        for rid in self.report_ids:
+            candidate = self.reports[rid]
+            if candidate.program_id != report.program_id:
+                continue
+            if int(candidate.registration_id) >= int(report.registration_id):
+                continue
+            if candidate.status != REPORT_SUBMITTED and candidate.status != REPORT_APPEALED:
+                continue
+            if now > int(candidate.submitted_at) + PRIORITY_WINDOW_SECONDS:
+                continue
+            raise gl.vm.UserError(
+                "[EXPECTED] an earlier-registered report in this program "
+                "is awaiting triage; triage it first"
+            )
 
     def _pay_report(self, program: Program, report: Report) -> None:
         """Move one report's bounty to the reporter and update totals.
@@ -618,29 +811,107 @@ class BugBountyTriage(gl.Contract):
         return {"program_id": program_id, "status": program.status, "pool_balance": program.pool_balance}
 
     @gl.public.write
-    def submit_report(
-        self, program_id: u256, title: str, description: str, poc_url: str, component: str
-    ) -> dict:
-        """Submit a vulnerability report to an active program.
+    def register_report(self, program_id: u256, commitment: str) -> dict:
+        """Register a commitment to a report before revealing it.
 
-        Anyone may submit. The PoC URL must start with http:// or
-        https://. Returns the new report id; the report starts
-        SUBMITTED and awaits triage.
+        The caller becomes the registered reporter: eligibility is
+        bound to this authenticated address, never to anything inside
+        the report content. The commitment (see compute_commitment)
+        hides the report fields and a private salt until reveal, and
+        the registration id fixes the report's place in the triage
+        queue. The same commitment cannot be registered twice in one
+        program, so a copied commitment cannot be re-registered under
+        another address. Returns the registration id.
         """
         program_id = _as_u256(program_id, "program id")
         program = self._require_program(program_id)
+        if program.status != PROGRAM_ACTIVE:
+            raise gl.vm.UserError("[EXPECTED] program is not active")
+        clean_commitment = _clean_commitment(commitment)
+        for reg_id in self.registration_ids:
+            existing = self.registrations[reg_id]
+            if existing.program_id == program_id and existing.commitment == clean_commitment:
+                raise gl.vm.UserError("[EXPECTED] commitment is already registered in this program")
+        self.registration_counter = self.registration_counter + u256(1)
+        registration_id = self.registration_counter
+        registered_at = _now_seconds()
+        self.registrations[registration_id] = Registration(
+            registration_id=registration_id,
+            program_id=program_id,
+            reporter=gl.message.sender_address,
+            commitment=clean_commitment,
+            registered_at=registered_at,
+            report_id=u256(0),
+        )
+        self.registration_ids.append(registration_id)
+        return {
+            "registration_id": registration_id,
+            "program_id": program_id,
+            "reporter": gl.message.sender_address.as_hex,
+            "registered_at": registered_at,
+        }
+
+    @gl.public.write
+    def submit_report(
+        self,
+        registration_id: u256,
+        title: str,
+        description: str,
+        poc_url: str,
+        component: str,
+        salt: str,
+    ) -> dict:
+        """Reveal a registered report to its program.
+
+        Only the registered reporter may reveal, only once, and only
+        with the exact fields and salt behind the commitment: the
+        contract recomputes the commitment from the caller's address
+        and the revealed fields and requires an exact match. Copied
+        report details revealed from any other address, or against
+        the original registration, revert. The PoC URL must start
+        with http:// or https://. Returns the new report id; the
+        report starts SUBMITTED and awaits triage. A failed reveal
+        consumes nothing — the registration stays usable with the
+        correct fields, and a reporter who lost the salt can simply
+        register again.
+        """
+        registration_id = _as_u256(registration_id, "registration id")
+        registration = self._require_registration(registration_id)
+        if gl.message.sender_address != registration.reporter:
+            raise gl.vm.UserError(
+                "[EXPECTED] only the registered reporter can reveal this report"
+            )
+        if registration.report_id != u256(0):
+            raise gl.vm.UserError("[EXPECTED] registration has already been revealed")
+        program = self._require_program(registration.program_id)
         if program.status != PROGRAM_ACTIVE:
             raise gl.vm.UserError("[EXPECTED] program is not active")
         clean_title = _clean_text(title, "report title", MAX_TITLE_CHARS)
         clean_description = _clean_text(description, "report description", MAX_REPORT_DESCRIPTION_CHARS)
         clean_component = _clean_text(component, "component", MAX_COMPONENT_CHARS)
         clean_url = _clean_url(poc_url)
+        clean_salt = _clean_salt(salt)
+        expected = _commitment_for(
+            registration.program_id,
+            registration.reporter,
+            clean_title,
+            clean_description,
+            clean_url,
+            clean_component,
+            clean_salt,
+        )
+        if expected != registration.commitment:
+            raise gl.vm.UserError(
+                "[EXPECTED] revealed report does not match the registered commitment"
+            )
         self.report_counter = self.report_counter + u256(1)
         report_id = self.report_counter
         self.reports[report_id] = Report(
             report_id=report_id,
-            program_id=program_id,
-            reporter=gl.message.sender_address,
+            program_id=registration.program_id,
+            reporter=registration.reporter,
+            registration_id=registration_id,
+            registered_at=registration.registered_at,
             title=clean_title,
             description=clean_description,
             component=clean_component,
@@ -657,7 +928,15 @@ class BugBountyTriage(gl.Contract):
             triaged_at=u256(0),
         )
         self.report_ids.append(report_id)
-        return {"report_id": report_id, "status": REPORT_SUBMITTED}
+        registration.report_id = report_id
+        self.registrations[registration_id] = registration
+        return {
+            "report_id": report_id,
+            "program_id": registration.program_id,
+            "registration_id": registration_id,
+            "reporter": registration.reporter.as_hex,
+            "status": REPORT_SUBMITTED,
+        }
 
     @gl.public.write
     def triage_report(self, report_id: u256) -> dict:
@@ -667,11 +946,20 @@ class BugBountyTriage(gl.Contract):
         does. The report must be SUBMITTED (first triage) or APPEALED
         (triage of an appeal). The leader fetches the PoC page and
         judges validity, severity, and duplication against the
-        program's earlier reports; the validator re-runs the same
+        program's paid or approved reports; the validator re-runs the same
         judgement and the round only finalizes when validity, severity,
         and duplicate_of all match exactly. If consensus fails, the
         transaction does not finalize and the report stays SUBMITTED or
         APPEALED, so the triage can be retried.
+
+        Triage runs in registration order: while an earlier-registered
+        report in the same program is still awaiting triage inside its
+        priority window, this call reverts and can be retried after
+        the earlier report is triaged (anyone may triage it). A later
+        copy therefore cannot be rushed to payout ahead of the
+        original. Only paid or approved reports can be duplicated, so
+        an earlier invalid or premature submission never blocks this
+        report from being evaluated and paid.
 
         After consensus, settlement is deterministic code: a valid
         report pays its fixed-table bounty from the pool when the pool
@@ -687,6 +975,7 @@ class BugBountyTriage(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] program is not active")
         if report.status != REPORT_SUBMITTED and report.status != REPORT_APPEALED:
             raise gl.vm.UserError("[EXPECTED] report is not awaiting triage")
+        self._require_triage_priority(report)
         was_appeal = report.status == REPORT_APPEALED
 
         # Copy the report out of storage before the nondet block. The
@@ -773,9 +1062,12 @@ class BugBountyTriage(gl.Contract):
         """Pay an approved bounty once the pool can cover it.
 
         Anyone may call this: the caller decides nothing, the recorded
-        bounty and the pool balance do. Only a VALID_APPROVED report
-        can be paid, and only while its program is active and its pool
-        holds at least the bounty. The report becomes VALID_PAID.
+        bounty and the pool balance do, and the money always goes to
+        the registered reporter — an impersonator triggering payment
+        pays the real reporter, never themselves. Only a
+        VALID_APPROVED report can be paid, and only while its program
+        is active and its pool holds at least the bounty. The report
+        becomes VALID_PAID.
         """
         report_id = _as_u256(report_id, "report id")
         report = self._require_report(report_id)
@@ -803,11 +1095,13 @@ class BugBountyTriage(gl.Contract):
     def appeal_report(self, report_id: u256, new_poc_url: str) -> dict:
         """Appeal a rejected report once, with a new PoC.
 
-        Only the reporter may call this, and only while the report is
-        REJECTED. The appeal replaces the PoC URL and moves the report
-        to APPEALED, where triage_report judges it again. A second
-        rejection after an appeal is final: the report moves to
-        REJECTED_FINAL and cannot be appealed again.
+        Only the registered reporter may call this, and only while the
+        report is REJECTED and inside its appeal window. The appeal
+        replaces the PoC URL and moves the report to APPEALED, where
+        triage_report judges it again. A second rejection after an
+        appeal is final for this report: it moves to REJECTED_FINAL
+        and cannot be appealed again, but it never blocks a fresh
+        registration and submission of the legitimate report.
         """
         report_id = _as_u256(report_id, "report id")
         report = self._require_report(report_id)
@@ -817,6 +1111,11 @@ class BugBountyTriage(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] only a rejected report can be appealed")
         if report.appeal_count != u256(0):
             raise gl.vm.UserError("[EXPECTED] this report has already used its one appeal")
+        if int(_now_seconds()) > int(report.triaged_at) + APPEAL_WINDOW_SECONDS:
+            raise gl.vm.UserError(
+                "[EXPECTED] the appeal window for this report has closed; "
+                "register and submit a fresh report instead"
+            )
         clean_url = _clean_url(new_poc_url)
         report.poc_url = clean_url
         report.appeal_count = report.appeal_count + u256(1)
@@ -829,11 +1128,13 @@ class BugBountyTriage(gl.Contract):
         """Close a program and refund the remaining pool to the owner.
 
         Only the project owner may call this, and only while the
-        program is ACTIVE and no report is still awaiting triage
-        (SUBMITTED or APPEALED). The unspent pool goes back to the
-        owner in one transfer. Reports already settled stay settled;
-        an approved-but-unpaid bounty in a closed program can no
-        longer be paid, so close only when the owner accepts that.
+        program is ACTIVE and nothing is still owed or live: no
+        report awaiting triage (SUBMITTED or APPEALED), no
+        approved-but-unpaid bounty (VALID_APPROVED), and no rejected
+        report still inside its appeal window. Closing can therefore
+        never strand an approved payout or cut off an appeal by
+        refunding the pool early. The unspent pool goes back to the
+        owner in one transfer; reports already settled stay settled.
         """
         program_id = _as_u256(program_id, "program id")
         program = self._require_program(program_id)
@@ -841,12 +1142,17 @@ class BugBountyTriage(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] only the program owner can close a program")
         if program.status != PROGRAM_ACTIVE:
             raise gl.vm.UserError("[EXPECTED] program is not active")
+        now = int(_now_seconds())
         for rid in self.report_ids:
             candidate = self.reports[rid]
             if candidate.program_id != program_id:
                 continue
             if candidate.status == REPORT_SUBMITTED or candidate.status == REPORT_APPEALED:
                 raise gl.vm.UserError("[EXPECTED] program still has reports awaiting triage")
+            if candidate.status == REPORT_VALID_APPROVED:
+                raise gl.vm.UserError("[EXPECTED] program still has an approved unpaid bounty")
+            if candidate.status == REPORT_REJECTED and now <= int(candidate.triaged_at) + APPEAL_WINDOW_SECONDS:
+                raise gl.vm.UserError("[EXPECTED] program still has a report inside its appeal window")
         refund = program.pool_balance
         program.pool_balance = u256(0)
         program.status = PROGRAM_CLOSED
@@ -857,9 +1163,53 @@ class BugBountyTriage(gl.Contract):
 
     # -- public views ---------------------------------------------------
     @gl.public.view
+    def compute_commitment(
+        self,
+        program_id: u256,
+        reporter: Address,
+        title: str,
+        description: str,
+        poc_url: str,
+        component: str,
+        salt: str,
+    ) -> dict:
+        """Compute the commitment for one report, off the record.
+
+        A view: nothing is stored, so a reporter can work out the
+        digest for their own address, fields, and private salt, then
+        register only the digest with register_report. The reporter
+        argument must be the address that will register and reveal;
+        the same fields under any other address give a different
+        commitment.
+        """
+        program_id = _as_u256(program_id, "program id")
+        reporter = _as_address(reporter, "reporter")
+        clean_title = _clean_text(title, "report title", MAX_TITLE_CHARS)
+        clean_description = _clean_text(description, "report description", MAX_REPORT_DESCRIPTION_CHARS)
+        clean_component = _clean_text(component, "component", MAX_COMPONENT_CHARS)
+        clean_url = _clean_url(poc_url)
+        clean_salt = _clean_salt(salt)
+        return {
+            "commitment": _commitment_for(
+                program_id,
+                reporter,
+                clean_title,
+                clean_description,
+                clean_url,
+                clean_component,
+                clean_salt,
+            )
+        }
+
+    @gl.public.view
     def get_program(self, program_id: u256) -> dict:
         program_id = _as_u256(program_id, "program id")
         return _program_to_dict(self._require_program(program_id))
+
+    @gl.public.view
+    def get_registration(self, registration_id: u256) -> dict:
+        registration_id = _as_u256(registration_id, "registration id")
+        return _registration_to_dict(self._require_registration(registration_id))
 
     @gl.public.view
     def get_report(self, report_id: u256) -> dict:
@@ -912,6 +1262,7 @@ class BugBountyTriage(gl.Contract):
             total_paid = total_paid + self.programs[pid].total_paid
         return {
             "programs": u256(len(self.program_ids)),
+            "registrations": u256(len(self.registration_ids)),
             "reports": u256(len(self.report_ids)),
             "open_reports": open_reports,
             "paid_reports": paid_reports,
