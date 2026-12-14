@@ -20,7 +20,7 @@ critical 10 GEN, high 5 GEN, medium 2 GEN, low 0.5 GEN, info 0 GEN.
 - Value attached to `create_program`: **20 GEN**.
 
 PoC pages must be public pages fetchable by a plain GET. For the
-checklist, use the four files in `examples/` in this repo, served from
+checklist, use the five files in `examples/` in this repo, served from
 their raw GitHub URLs once the repo is public (replace the branch if
 needed):
 
@@ -32,11 +32,15 @@ needed):
   `https://raw.githubusercontent.com/chenyejun/genlayer-bug-bounty-triage/main/examples/poc-invalid.md`
 - Duplicate report (expect duplicate / DUPLICATE, linked to report 1):
   `https://raw.githubusercontent.com/chenyejun/genlayer-bug-bounty-triage/main/examples/poc-duplicate.md`
-- Profile-bio XSS report (appeal evidence; a different bug from the
-  comment XSS and the SSRF, expect valid / high / 5 GEN):
+- Profile-bio XSS report (a different bug from the comment XSS and
+  the SSRF, expect valid / high / 5 GEN when it is a report's
+  primary source):
   `https://raw.githubusercontent.com/chenyejun/genlayer-bug-bounty-triage/main/examples/poc-profile-xss.md`
+- Permanently unavailable primary source (this path does not exist
+  in the repo, so the raw URL returns HTTP 404):
+  `https://raw.githubusercontent.com/chenyejun/genlayer-bug-bounty-triage/main/examples/poc-does-not-exist.md`
 
-Until the repo is pushed, the same four files can be served from any
+Until the repo is pushed, the same five files can be served from any
 public static host (a gist, a public repo file, a static page) — the
 URLs above are the canonical ones for the submission.
 
@@ -156,35 +160,41 @@ component `web-frontend`, fresh salt), then call `triage_report(3)`.
 - Verify with `get_program(1)`: `pool_balance` is unchanged at
   `5000000000000000000`.
 
-### 7. `appeal_report` — rejected report, new PoC, second triage pays
+### 7. `appeal_report` — rejected report, same primary source
 
 Call from the **reporter** wallet, only while report 3 is `REJECTED`
-and inside its 30-day appeal window:
-`appeal_report(3, <poc-profile-xss.md URL>)` — use the profile-bio
-XSS PoC as the new evidence for the checklist. It must be a
-*different* valid bug from every report already paid or approved in
-the program (the comment XSS, report 1, and the SSRF, report 2):
-appealing with the same bug as a paid report is correctly judged
-DUPLICATE, not paid (verified on StudioNet 2026-11-30, when this
-step reused the XSS PoC and came back DUPLICATE with the pool left
-at 5 GEN).
+and inside its 30-day appeal window: `appeal_report(3)`. Note the
+Studio form has **no URL field** for this method: an appeal cannot
+name a caller-selected secondary source. It re-triages the primary
+source bound into the report's commitment (here
+<poc-invalid.md URL>), so the way to win an appeal is to fix the
+page at that original URL first. The canonical checklist URL is a
+fixed repo file, so this step demonstrates the unchanged-primary
+path; the fix-the-page-then-appeal success path needs a primary URL
+the reporter controls and is covered by the direct test
+`test_appeal_retriages_fixed_primary_source_and_pays`.
 
-- Expected: returns `status` `APPEALED`.
+- Expected: returns `status` `APPEALED`, `poc_url` still
+  <poc-invalid.md URL>.
 - Verify with `get_report(3)`: `status` is `APPEALED`,
-  `appeal_count` is `1`, `poc_url` is the new URL.
-- Then call `triage_report(3)` again: expect `VALID_PAID`,
-  `severity` `high`, `bounty` `5000000000000000000`. The pool holds
-  exactly 5 GEN after steps 4–5, so the appeal bounty empties it —
-  step 10's close refund is 0 GEN. (If the verdict comes back
-  `medium` instead, the bounty is 2 GEN and the refund is 3 GEN;
-  record the actual numbers.)
-- If the appeal triage rejects again, the report becomes
-  `REJECTED_FINAL`: a further `appeal_report` reverts with
+  `appeal_count` is `1`, `poc_url` is unchanged, `load_attempts`
+  is `0`.
+- Then call `triage_report(3)` again: the unchanged primary page is
+  still invalid, so expect `REJECTED_FINAL`, `validity` `invalid`,
+  `bounty` `0`. The pool still holds exactly 5 GEN after steps 4–5
+  — step 10's close refund is 5 GEN.
+- A further `appeal_report(3)` reverts with
   `[EXPECTED] only a rejected report can be appealed`, and a further
-  `triage_report` reverts with
+  `triage_report(3)` reverts with
   `[EXPECTED] report is not awaiting triage`.
 - Negative check, appeal from any other wallet: reverts with
   `[EXPECTED] only the reporter can appeal a report`.
+- Secondary-source check: there is no call in this checklist (or in
+  the contract) that could have settled report 3 from
+  <poc-profile-xss.md URL> or any other secondary page. The direct
+  test `test_secondary_source_cannot_settle_appeal_payout` covers
+  the stronger case: a valid secondary page plus a ready verdict
+  still pays nothing while the primary source 404s.
 
 ### 8. `triage_report` — duplicate report pays nothing
 
@@ -232,9 +242,10 @@ Program 1 now has no open reports, no approved unpaid bounty, and
 no live appeal window (all four reports are settled). Call
 `close_program(1)` from the **owner** wallet.
 
-- Expected: returns `status` `CLOSED`, `refunded` is whatever is left
-  in the pool (`0 GEN` after the step-7 appeal flow pays the last
-  5 GEN; 3 GEN if the appeal verdict was `medium`).
+- Expected: returns `status` `CLOSED`, `refunded` is
+  `5000000000000000000` (5 GEN: 20 funded, 5 + 10 paid in steps
+  4–5, nothing paid by the rejected, appealed, or duplicate
+  reports).
 - Verify with `get_program(1)`: `status` is `CLOSED`,
   `pool_balance` is `0`.
 - Verify the **owner wallet balance** increased by the refunded amount.
@@ -298,14 +309,65 @@ reporter.**
    gained nothing. `pay_bounty` on the copy reverts with
    `[EXPECTED] report does not have an approved unpaid bounty`.
 
-### 12. Views
+### 12. Unavailable primary source — recorded, retryable, then final
+
+Use a fresh program: create program 4
+(`create_program("Availability demo", "Primary-source checks.")`,
+value 5 GEN). From the reporter wallet, submit a report whose
+primary source does not exist: title `Stored XSS in comments`,
+description `See the PoC page for reproduction steps.`, PoC URL
+<poc-does-not-exist.md URL> (raw GitHub returns HTTP 404 for it),
+component `web-frontend`, fresh salt. Note the report id.
+
+1. Call `triage_report(<id>)` three times, from any wallet. Each
+   call **succeeds as a transaction** and returns `status`
+   `SUBMITTED`, `validity` `unavailable`, `bounty` `0`, and
+   `load_attempts` `1`, then `2`, then `3`, with `load_error`
+   `http_404`. Verify with `get_report(<id>)`: `status` is still
+   `SUBMITTED`, `first_load_failure_at` and
+   `last_load_failure_at` are set, `last_load_error` is
+   `http_404`; `get_program(4)` still shows `pool_balance`
+   `5000000000000000000`, `total_paid` `0`. The failed primary
+   loads paid nothing and rejected nothing — the report is
+   retryable.
+2. `close_program(4)` from the owner reverts with
+   `[EXPECTED] program still has reports awaiting triage`, and
+   `finalize_unavailable_report(<id>)` reverts with
+   `[EXPECTED] primary PoC source is still inside its cure window`:
+   3 failures are recorded, but 7 days must pass since the first
+   failure before the report can be made final.
+3. **Live limit, stated plainly:** a checklist session cannot wait
+   out the 7-day cure window, so finalization and the refund are
+   demonstrated live only by coming back after the window:
+   `finalize_unavailable_report(<id>)` then returns `REJECTED_FINAL`,
+   `validity` `unavailable`, `load_attempts` `4` (the finalize
+   load re-check is recorded too), and `close_program(4)` refunds
+   the 5 GEN to the owner. Until then, that exact sequence is
+   covered by the direct test
+   `test_unavailable_primary_finalizes_after_cure_window_and_program_refunds`,
+   which warps time past the window.
+4. **Retryable recovery** is likewise hard to stage with the
+   canonical URLs, because the reporter cannot make the
+   nonexistent repo path appear. With a primary URL in a repo the
+   reporter controls it stages directly: submit while the file is
+   absent (404 attempt recorded, step 1 above), push the PoC file,
+   triage again and the report pays. The canonical run relies on
+   the direct tests
+   `test_failed_primary_load_is_retryable_until_page_recovers`
+   (fix the page, retry pays, finalize refused inside the window)
+   and `test_finalize_recheck_resets_attempts_when_primary_recovers`
+   (a recovered source is never finalized; its failure record is
+   reset).
+
+### 13. Views
 
 - `get_program_reports(1)`: four reports, ids `[1, 2, 3, 4]`, in
   submission order.
 - `list_reports()`: all reports across programs.
-- `stats()`: `programs` is `3` after step 11, `registrations` and
-  `reports` are the totals submitted, `open_reports` is `0` once
-  everything is settled, `paid_reports` counts the `VALID_PAID`
+- `stats()`: `programs` is `4` after step 12, `registrations` and
+  `reports` are the totals submitted, `open_reports` is `1` while
+  the step-12 report awaits its cure window (`0` once it is
+  finalized), `paid_reports` counts the `VALID_PAID`
   reports, `total_paid` is the sum of all programs' payouts.
 
 ## After deploy

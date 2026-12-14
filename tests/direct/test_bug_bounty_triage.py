@@ -39,7 +39,7 @@ ONE_GEN = 10**18
 URL_XSS = "https://example.org/poc/xss.md"
 URL_SSRF = "https://example.org/poc/ssrf.md"
 URL_INVALID = "https://example.org/poc/invalid.md"
-URL_INVALID_V2 = "https://example.org/poc/invalid-v2.md"
+URL_SECONDARY = "https://example.org/poc/secondary.md"
 URL_DUP = "https://example.org/poc/duplicate.md"
 
 PAGE_XSS = (
@@ -61,7 +61,7 @@ PAGE_INVALID = (
     "results page, but the output is HTML-encoded and nothing executes. "
     "The page source shows &lt;script&gt;. No script runs.\n"
 )
-PAGE_INVALID_V2 = (
+PAGE_PROFILE_XSS = (
     "# Stored XSS in profile bio\n\n"
     "Saving `<svg onload=alert(1)>` as the profile bio stores the payload "
     "and it runs for anyone viewing the profile. Reproduced on two accounts.\n"
@@ -149,6 +149,18 @@ def _mock_triage(vm, url, page, answer):
     vm.clear_mocks()
     vm.mock_web(re.escape(url), {"status": 200, "body": page})
     vm.mock_llm("triaging a vulnerability report", json.dumps(answer))
+
+
+def _mock_load_failure(vm, url, status=404):
+    """Register a primary source that fails to load with `status`.
+
+    An LLM answer is registered too, so a round that wrongly went on
+    to judge secondary evidence would have a verdict ready — the
+    unavailable outcome must come from the load failure alone.
+    """
+    vm.clear_mocks()
+    vm.mock_web(re.escape(url), {"status": status, "body": ""})
+    vm.mock_llm("triaging a vulnerability report", json.dumps(_triage_answer("valid", "high")))
 
 
 def _triage(vm, contract, report_id):
@@ -279,6 +291,10 @@ def test_submit_report_stores_report():
         assert report["bounty"] == 0
         assert report["appeal_count"] == 0
         assert report["submitted_at"] > 0
+        assert report["load_attempts"] == 0
+        assert report["first_load_failure_at"] == 0
+        assert report["last_load_failure_at"] == 0
+        assert report["last_load_error"] == ""
 
 
 def test_submit_report_rejects_bad_url_and_empty_fields():
@@ -446,26 +462,46 @@ def test_triage_invalid_rejects():
         assert contract.get_program(1)["pool_balance"] == 20 * ONE_GEN
 
 
-def test_appeal_with_new_poc_then_valid_triage():
+def test_appeal_retriages_fixed_primary_source_and_pays():
+    """An appeal re-triages the same configured primary source: the
+    reporter fixes the page at the original URL, then appeals. No
+    new URL is accepted, and poc_url never changes."""
     vm = _setup()
     with vm.activate():
         contract, owner, reporter, stranger = _deploy(vm)
         _create_program(contract, vm, owner)
         _submit(contract, vm, reporter, 1, url=URL_INVALID, title="Search reflects my query", component="web-frontend")
+
+        # The primary source is down for the first triage attempt:
+        # recorded, not rejected, nothing paid.
+        _mock_load_failure(vm, URL_INVALID, status=404)
+        result = _triage(vm, contract, 1)
+        assert result["status"] == "SUBMITTED"
+        assert result["validity"] == "unavailable"
+        assert contract.get_report(1)["load_attempts"] == 1
+
+        # It comes back with weak evidence and the report is rejected.
         _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
         _triage(vm, contract, 1)
         assert contract.get_report(1)["status"] == "REJECTED"
 
         vm.sender = reporter
-        result = contract.appeal_report(1, URL_INVALID_V2)
+        result = contract.appeal_report(1)
 
         assert result["status"] == "APPEALED"
+        assert result["poc_url"] == URL_INVALID
         report = contract.get_report(1)
         assert report["status"] == "APPEALED"
-        assert report["poc_url"] == URL_INVALID_V2
+        assert report["poc_url"] == URL_INVALID
         assert report["appeal_count"] == 1
+        # The appeal round starts with a fresh load-failure record.
+        assert report["load_attempts"] == 0
+        assert report["first_load_failure_at"] == 0
+        assert report["last_load_error"] == ""
 
-        _mock_triage(vm, URL_INVALID_V2, PAGE_INVALID_V2, _triage_answer("valid", "medium"))
+        # The reporter completes the proof at the same primary URL;
+        # the appeal triage judges that page and pays.
+        _mock_triage(vm, URL_INVALID, PAGE_PROFILE_XSS, _triage_answer("valid", "medium"))
         result = _triage(vm, contract, 1)
 
         assert result["status"] == "VALID_PAID"
@@ -484,15 +520,15 @@ def test_second_rejection_after_appeal_is_final():
         _triage(vm, contract, 1)
 
         vm.sender = reporter
-        contract.appeal_report(1, URL_INVALID_V2)
-        _mock_triage(vm, URL_INVALID_V2, PAGE_INVALID_V2, _triage_answer("invalid", "info"))
+        contract.appeal_report(1)
+        _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
         result = _triage(vm, contract, 1)
 
         assert result["status"] == "REJECTED_FINAL"
 
         vm.sender = reporter
         with vm.expect_revert("[EXPECTED] only a rejected report can be appealed"):
-            contract.appeal_report(1, URL_XSS)
+            contract.appeal_report(1)
         with vm.expect_revert("[EXPECTED] report is not awaiting triage"):
             contract.triage_report(1)
 
@@ -507,7 +543,7 @@ def test_appeal_only_by_reporter_and_only_when_rejected():
         # Not rejected yet: no appeal.
         vm.sender = reporter
         with vm.expect_revert("[EXPECTED] only a rejected report can be appealed"):
-            contract.appeal_report(1, URL_INVALID_V2)
+            contract.appeal_report(1)
 
         _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
         _triage(vm, contract, 1)
@@ -515,13 +551,13 @@ def test_appeal_only_by_reporter_and_only_when_rejected():
         # Not the reporter: no appeal.
         vm.sender = stranger
         with vm.expect_revert("[EXPECTED] only the reporter can appeal a report"):
-            contract.appeal_report(1, URL_INVALID_V2)
+            contract.appeal_report(1)
 
         # The reporter appeals once; a second appeal reverts.
         vm.sender = reporter
-        contract.appeal_report(1, URL_INVALID_V2)
+        contract.appeal_report(1)
         with vm.expect_revert("[EXPECTED] only a rejected report can be appealed"):
-            contract.appeal_report(1, URL_XSS)
+            contract.appeal_report(1)
 
 
 def test_triage_duplicate_links_original_report():
@@ -553,7 +589,7 @@ def test_triage_duplicate_links_original_report():
         # A duplicate cannot be appealed or paid.
         vm.sender = stranger
         with vm.expect_revert("[EXPECTED] only a rejected report can be appealed"):
-            contract.appeal_report(2, URL_XSS)
+            contract.appeal_report(2)
         with vm.expect_revert("[EXPECTED] report does not have an approved unpaid bounty"):
             contract.pay_bounty(2)
 
@@ -701,28 +737,262 @@ def test_bad_model_answers_are_llm_errors():
         assert contract.get_report(1)["status"] == "SUBMITTED"
 
 
-def test_triage_poc_fetch_failures():
+def test_triage_poc_fetch_failures_are_recorded_and_retryable():
+    """A primary source that fails to load is a consensus outcome,
+    not a revert: the attempt is recorded, nothing is paid, the
+    report is not rejected, and it stays SUBMITTED for a retry."""
     vm = _setup()
     with vm.activate():
         contract, owner, reporter, stranger = _deploy(vm)
         _create_program(contract, vm, owner)
         _submit(contract, vm, reporter, 1)
 
-        # PoC page gone: [EXTERNAL].
-        vm.clear_mocks()
-        vm.mock_web(re.escape(URL_XSS), {"status": 404, "body": ""})
-        vm.mock_llm("triaging a vulnerability report", json.dumps(_triage_answer("valid", "high")))
-        with vm.expect_revert("[EXTERNAL]"):
-            _triage(vm, contract, 1)
+        # PoC page gone (404): recorded as an unavailable outcome.
+        _mock_load_failure(vm, URL_XSS, status=404)
+        result = _triage(vm, contract, 1)
+
+        assert result["status"] == "SUBMITTED"
+        assert result["validity"] == "unavailable"
+        assert result["bounty"] == 0
+        assert result["load_attempts"] == 1
+        assert result["load_error"] == "http_404"
+        report = contract.get_report(1)
+        assert report["status"] == "SUBMITTED"
+        assert report["validity"] == ""
+        assert report["load_attempts"] == 1
+        assert report["first_load_failure_at"] > 0
+        assert report["last_load_failure_at"] == report["first_load_failure_at"]
+        assert report["last_load_error"] == "http_404"
+        assert contract.get_program(1)["pool_balance"] == 20 * ONE_GEN
+
+        # The validator agrees with the unavailable outcome when its
+        # own load of the primary source also fails...
+        assert vm.run_validator() is True
+        # ...and disagrees when the source loads for it, so a page
+        # that is up for one side can never be recorded unavailable.
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("valid", "high"))
+        assert vm.run_validator() is False
+
+        # PoC host failing (503): another recorded attempt, still
+        # retryable, still nothing paid or rejected.
+        _mock_load_failure(vm, URL_XSS, status=503)
+        result = _triage(vm, contract, 1)
+
+        assert result["status"] == "SUBMITTED"
+        assert result["validity"] == "unavailable"
+        assert result["load_attempts"] == 2
+        assert result["load_error"] == "http_503"
+        report = contract.get_report(1)
+        assert report["status"] == "SUBMITTED"
+        assert report["load_attempts"] == 2
+        assert report["last_load_error"] == "http_503"
+        assert contract.get_program(1)["pool_balance"] == 20 * ONE_GEN
+        assert contract.get_program(1)["total_paid"] == 0
+
+
+# -- primary source availability: retryable, then final -------------------
+
+
+def test_failed_primary_load_is_retryable_until_page_recovers():
+    """Failed primary loads never pay and never finally reject:
+    inside the cure window the report cannot be finalized, and once
+    the page is fixed at the same URL triage pays as usual."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+        _submit(contract, vm, reporter, 1)
+
+        for attempt in (1, 2, 3):
+            _mock_load_failure(vm, URL_XSS, status=404)
+            result = _triage(vm, contract, 1)
+            assert result["status"] == "SUBMITTED"
+            assert result["validity"] == "unavailable"
+            assert result["load_attempts"] == attempt
+            assert contract.get_program(1)["pool_balance"] == 20 * ONE_GEN
+
+        # Three failures, but the seven-day cure window from the
+        # first failure has not elapsed: finalization is refused.
+        with vm.expect_revert("[EXPECTED] primary PoC source is still inside its cure window"):
+            contract.finalize_unavailable_report(1)
         assert contract.get_report(1)["status"] == "SUBMITTED"
 
-        # PoC host failing: [TRANSIENT].
-        vm.clear_mocks()
-        vm.mock_web(re.escape(URL_XSS), {"status": 503, "body": ""})
-        vm.mock_llm("triaging a vulnerability report", json.dumps(_triage_answer("valid", "high")))
-        with vm.expect_revert("[TRANSIENT]"):
+        # The reporter restores the page at the primary URL; the
+        # retry loads it, judges it, and pays.
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("valid", "high"))
+        result = _triage(vm, contract, 1)
+
+        assert result["status"] == "VALID_PAID"
+        assert result["bounty"] == 5 * ONE_GEN
+        assert contract.get_program(1)["pool_balance"] == 15 * ONE_GEN
+        assert contract.get_report(1)["load_attempts"] == 3
+
+
+def test_unavailable_primary_finalizes_after_cure_window_and_program_refunds():
+    """A permanently unavailable primary source reaches a final,
+    refundable state: repeated recorded failures plus the cure
+    window let anyone finalize it, and the pool is no longer locked
+    behind it."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+        _submit(contract, vm, reporter, 1)
+
+        _mock_load_failure(vm, URL_XSS, status=404)
+        result = _triage(vm, contract, 1)
+        assert result["load_attempts"] == 1
+
+        # One failure is not enough to finalize, even after the
+        # cure window has long passed.
+        vm.warp("2026-12-08T00:00:00Z")
+        with vm.expect_revert("[EXPECTED] primary PoC source has not failed to load enough times"):
+            contract.finalize_unavailable_report(1)
+
+        # Two more consensus-agreed failures reach the threshold.
+        for attempt in (2, 3):
+            _mock_load_failure(vm, URL_XSS, status=404)
+            result = _triage(vm, contract, 1)
+            assert result["status"] == "SUBMITTED"
+            assert result["load_attempts"] == attempt
+
+        # While the dead report is still open the pool stays locked.
+        vm.sender = owner
+        with vm.expect_revert("[EXPECTED] program still has reports awaiting triage"):
+            contract.close_program(1)
+
+        # Anyone finalizes it; the load is re-checked in consensus
+        # and still fails, so the report becomes final with no bounty.
+        vm.sender = stranger
+        _mock_load_failure(vm, URL_XSS, status=404)
+        result = contract.finalize_unavailable_report(1)
+
+        assert result["status"] == "REJECTED_FINAL"
+        assert result["validity"] == "unavailable"
+        assert result["bounty"] == 0
+        assert result["load_attempts"] == 4
+        assert result["load_error"] == "http_404"
+        report = contract.get_report(1)
+        assert report["status"] == "REJECTED_FINAL"
+        assert report["bounty"] == 0
+        assert contract.get_program(1)["pool_balance"] == 20 * ONE_GEN
+        assert contract.get_program(1)["total_paid"] == 0
+
+        # A finalized report cannot be triaged, appealed, or
+        # finalized again.
+        with vm.expect_revert("[EXPECTED] report is not awaiting triage"):
             _triage(vm, contract, 1)
-        assert contract.get_report(1)["status"] == "SUBMITTED"
+        vm.sender = reporter
+        with vm.expect_revert("[EXPECTED] only a rejected report can be appealed"):
+            contract.appeal_report(1)
+        with vm.expect_revert("[EXPECTED] report is not awaiting triage"):
+            contract.finalize_unavailable_report(1)
+
+        # It does not block the legitimate report either: a fresh
+        # submission is evaluated and paid.
+        _submit(contract, vm, reporter, 1, url=URL_SSRF, title="SSRF in avatar fetch", component="image-service")
+        _mock_triage(vm, URL_SSRF, PAGE_SSRF, _triage_answer("valid", "critical"))
+        result = _triage(vm, contract, 2)
+        assert result["status"] == "VALID_PAID"
+        assert result["bounty"] == 10 * ONE_GEN
+
+        # And the program can finally close and refund the rest.
+        vm.sender = owner
+        result = contract.close_program(1)
+        assert result["status"] == "CLOSED"
+        assert result["refunded"] == 10 * ONE_GEN
+        assert contract.get_program(1)["pool_balance"] == 0
+
+
+def test_finalize_recheck_resets_attempts_when_primary_recovers():
+    """Finalize re-checks the primary source in consensus: a source
+    that loads again is not finalized, its failure record is reset,
+    and ordinary triage can still pay it."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+        _submit(contract, vm, reporter, 1)
+
+        for _ in range(3):
+            _mock_load_failure(vm, URL_XSS, status=404)
+            _triage(vm, contract, 1)
+        assert contract.get_report(1)["load_attempts"] == 3
+
+        # Past the cure window, but the page is back: the finalize
+        # re-check loads it and refuses to finalize.
+        vm.warp("2026-12-08T00:00:00Z")
+        vm.clear_mocks()
+        vm.mock_web(re.escape(URL_XSS), {"status": 200, "body": PAGE_XSS})
+        result = contract.finalize_unavailable_report(1)
+
+        assert result["status"] == "SUBMITTED"
+        assert result["load_attempts"] == 0
+        report = contract.get_report(1)
+        assert report["status"] == "SUBMITTED"
+        assert report["load_attempts"] == 0
+        assert report["first_load_failure_at"] == 0
+        assert report["last_load_error"] == ""
+        assert contract.get_program(1)["pool_balance"] == 20 * ONE_GEN
+
+        # The recovered report triages and pays normally.
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("valid", "high"))
+        result = _triage(vm, contract, 1)
+        assert result["status"] == "VALID_PAID"
+        assert result["bounty"] == 5 * ONE_GEN
+
+
+def test_secondary_source_cannot_settle_appeal_payout():
+    """No caller-selected secondary source can settle a report:
+    appeal_report takes no URL at all, and even with a valid page
+    waiting at a secondary URL, an appeal triage whose primary
+    source does not load pays nothing."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+        _submit(contract, vm, reporter, 1, url=URL_INVALID, title="Search reflects my query", component="web-frontend")
+        _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
+        _triage(vm, contract, 1)
+        assert contract.get_report(1)["status"] == "REJECTED"
+
+        # There is no appeal path that accepts a secondary URL.
+        vm.sender = reporter
+        try:
+            contract.appeal_report(1, URL_SECONDARY)
+            raise AssertionError("appeal_report accepted a secondary URL")
+        except TypeError:
+            pass
+        report = contract.get_report(1)
+        assert report["status"] == "REJECTED"
+        assert report["appeal_count"] == 0
+        assert report["poc_url"] == URL_INVALID
+
+        # Appeal on the primary source. The primary page is now gone
+        # (404) while a valid proof sits at the secondary URL with a
+        # model verdict ready to pay: the appeal triage still settles
+        # nothing, because only the primary source is ever fetched.
+        result = contract.appeal_report(1)
+        assert result["status"] == "APPEALED"
+        assert result["poc_url"] == URL_INVALID
+
+        vm.clear_mocks()
+        vm.mock_web(re.escape(URL_INVALID), {"status": 404, "body": ""})
+        vm.mock_web(re.escape(URL_SECONDARY), {"status": 200, "body": PAGE_PROFILE_XSS})
+        vm.mock_llm("triaging a vulnerability report", json.dumps(_triage_answer("valid", "high")))
+        result = _triage(vm, contract, 1)
+
+        assert result["status"] == "APPEALED"
+        assert result["validity"] == "unavailable"
+        assert result["bounty"] == 0
+        assert result["load_attempts"] == 1
+        assert result["load_error"] == "http_404"
+        report = contract.get_report(1)
+        assert report["status"] == "APPEALED"
+        assert report["poc_url"] == URL_INVALID
+        assert report["bounty"] == 0
+        assert contract.get_program(1)["pool_balance"] == 20 * ONE_GEN
+        assert contract.get_program(1)["total_paid"] == 0
 
 
 def test_triage_twice_and_unknown_ids_rejected():
@@ -806,7 +1076,7 @@ def test_rejected_final_report_can_be_resubmitted_fresh_and_paid():
         _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
         _triage(vm, contract, 1)
         vm.sender = reporter
-        contract.appeal_report(1, URL_INVALID)
+        contract.appeal_report(1)
         _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
         result = _triage(vm, contract, 1)
         assert result["status"] == "REJECTED_FINAL"
@@ -1057,7 +1327,7 @@ def test_close_blocked_during_appeal_window_then_allowed():
         vm.warp("2026-12-31T00:00:01Z")
         vm.sender = reporter
         with vm.expect_revert("[EXPECTED] the appeal window for this report has closed"):
-            contract.appeal_report(1, URL_XSS)
+            contract.appeal_report(1)
         vm.sender = owner
         result = contract.close_program(1)
         assert result["status"] == "CLOSED"

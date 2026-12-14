@@ -43,13 +43,43 @@ the round only finalizes when validity, severity, and the duplicate
 link all match exactly. A report that duplicates a paid or approved one pays
 nothing; a report the pool cannot cover yet is recorded as approved
 and can be paid later once the pool is topped up; a rejected report
-can be appealed exactly once with a new PoC.
+can be appealed exactly once.
+
+The PoC URL bound into the commitment at registration is the
+report's configured primary source, and it is the only source that
+can ever settle the report. Triage always fetches that stored URL:
+no method accepts a caller-selected secondary URL, and an appeal
+re-triages the same primary source (the reporter fixes the page at
+the original URL, then appeals). A payout therefore requires the
+configured primary source itself to load and to be judged valid in
+consensus; evidence hosted anywhere else settles nothing.
+
+A primary source that fails to load neither pays nor finally
+rejects. The failure is itself a consensus outcome: leader and
+validator must both fail to load the primary source for the round
+to agree, and the agreed failure is recorded on the report (attempt
+count, first and last failure times, error class) while the report
+stays SUBMITTED or APPEALED, so triage stays retryable once the
+page is fixed. Only a source that stays unavailable — at least
+three recorded load failures spanning a seven-day cure window from
+the first failure — can be finalized by anyone into
+REJECTED_FINAL, and finalize re-checks in consensus that the
+primary source still does not load before writing that final
+state. A permanently dead PoC therefore cannot lock a program's
+pool forever: after finalization the program can close and refund,
+while a source that comes back inside the window is triaged (or
+has its failure record reset by the finalize re-check) and can
+still be paid.
 
 State machine, per report:
 
     SUBMITTED -> VALID_PAID / VALID_APPROVED / REJECTED / DUPLICATE
               -> APPEALED -> VALID_PAID / VALID_APPROVED
                           -> REJECTED_FINAL / DUPLICATE
+    SUBMITTED / APPEALED --primary source unavailable--> same state
+              (failure recorded, retryable)
+    SUBMITTED / APPEALED --finalize_unavailable_report-->
+              REJECTED_FINAL
 
 A report triaged while APPEALED that comes back duplicate is marked
 DUPLICATE, not rejected: the appeal was about the evidence, and the
@@ -81,7 +111,9 @@ from genlayer import *
 # apart from transient ones: [EXPECTED] and [EXTERNAL] must match
 # exactly, [TRANSIENT] only has to be transient on both sides, and
 # [LLM_ERROR] never agrees, so a bad model answer rotates the leader
-# instead of locking bad state in.
+# instead of locking bad state in. A primary PoC source that fails to
+# load is not raised at all: it returns as an unavailable consensus
+# outcome so the failure can be recorded (see _try_fetch_poc_text).
 ERR_EXPECTED = "[EXPECTED]"
 ERR_EXTERNAL = "[EXTERNAL]"
 ERR_TRANSIENT = "[TRANSIENT]"
@@ -130,6 +162,19 @@ MAX_SALT_CHARS = 128
 APPEAL_WINDOW_SECONDS = 30 * 24 * 60 * 60
 PRIORITY_WINDOW_SECONDS = 30 * 24 * 60 * 60
 
+# When a primary PoC source counts as permanently unavailable. A
+# single failed load proves nothing (hosts blip, deploys roll), so
+# finalization needs repeated consensus-agreed load failures, and
+# the reporter gets a cure window measured from the first recorded
+# failure — not from submission, so a page that dies long after
+# submission still gets its full window to come back. Three failures
+# rule out one bad afternoon; seven days is long enough to restore a
+# deleted repository or fix hosting, and short enough that a dead
+# report cannot hold the pool hostage. Both conditions must hold,
+# and finalize re-checks the load in consensus before finalizing.
+PRIMARY_LOAD_MIN_FAILED_ATTEMPTS = 3
+PRIMARY_LOAD_CURE_WINDOW_SECONDS = 7 * 24 * 60 * 60
+
 PROGRAM_ACTIVE = "ACTIVE"
 PROGRAM_CLOSED = "CLOSED"
 
@@ -144,6 +189,11 @@ REPORT_DUPLICATE = "DUPLICATE"
 VALIDITY_VALID = "valid"
 VALIDITY_INVALID = "invalid"
 VALIDITY_DUPLICATE = "duplicate"
+# Consensus outcome when the configured primary source does not
+# load. Produced only by the fetch path in deterministic code, never
+# by the model: it is deliberately not in VALIDITIES below, so a
+# model answer claiming it fails validation as [LLM_ERROR].
+VALIDITY_UNAVAILABLE = "unavailable"
 
 SEVERITY_CRITICAL = "critical"
 SEVERITY_HIGH = "high"
@@ -228,6 +278,18 @@ class Report:
     appeal_count: u256
     submitted_at: u256
     triaged_at: u256
+    # Primary-source load failure record. load_attempts counts
+    # consensus-agreed failures to load poc_url (the configured
+    # primary source); first/last_load_failure_at bound the cure
+    # window; last_load_error is the error class of the most recent
+    # failure ("http_404", "empty_body", "unreachable", ...). All
+    # zero/empty while the source has never failed to load, and
+    # reset when an appeal starts a fresh round or a finalize
+    # re-check finds the source loading again.
+    load_attempts: u256
+    first_load_failure_at: u256
+    last_load_failure_at: u256
+    last_load_error: str
 
 
 def _fail(prefix: str, detail: str) -> None:
@@ -410,26 +472,40 @@ def _bounty_for_severity(severity: str) -> u256:
     return BOUNTY_INFO
 
 
-def _fetch_poc_text(url: str) -> str:
-    """Fetch the PoC page for one triage round.
+def _try_fetch_poc_text(url: str) -> dict:
+    """Try to load the configured primary PoC source once.
 
-    Runs inside the leader and inside the validator, so both sides observe
-    the same URL. Failures carry a stable prefix: 429 and 5xx are
-    [TRANSIENT] (worth retrying later), anything else is [EXTERNAL] (the
-    URL itself is wrong). Messages are fixed strings, never built from
-    fetched content, so both consensus sides raise the identical error.
+    Runs inside the leader and inside the validator, so both sides
+    observe the same URL. A load failure is returned as a value, not
+    raised: raising inside the consensus round would roll the whole
+    transaction back and the failure could never be recorded, which
+    is how a dead PoC used to leave a report SUBMITTED forever with
+    the pool locked behind it. Returned as a value, the failure is
+    an ordinary consensus outcome — leader and validator must both
+    fail to load for the round to agree — and deterministic code
+    after the round records the attempt and keeps the report
+    retryable.
+
+    Returns {"loaded": True, "text": ..., "load_error": ""} on an
+    HTTP 200 with a non-empty body, otherwise {"loaded": False,
+    "text": "", "load_error": <class>}, where the class is
+    "http_<status>" for a non-200 response, "empty_body" for a 200
+    with no body, and "unreachable" when the fetch itself fails
+    (DNS, connection, timeout). Classes are fixed strings built only
+    from the status code, never from fetched content.
     """
-    response = gl.nondet.web.get(url)
-    if response.status == 429 or response.status >= 500:
-        raise gl.vm.UserError("[TRANSIENT] PoC host is temporarily unavailable")
+    try:
+        response = gl.nondet.web.get(url)
+    except Exception:
+        return {"loaded": False, "text": "", "load_error": "unreachable"}
     if response.status != 200:
-        raise gl.vm.UserError("[EXTERNAL] PoC URL did not return HTTP 200")
+        return {"loaded": False, "text": "", "load_error": "http_" + str(int(response.status))}
     if response.body is None or len(response.body) == 0:
-        raise gl.vm.UserError("[EXTERNAL] PoC URL returned an empty body")
+        return {"loaded": False, "text": "", "load_error": "empty_body"}
     text = response.body.decode("utf-8", errors="replace")
     if len(text) > MAX_POC_CHARS:
         text = text[:MAX_POC_CHARS]
-    return text
+    return {"loaded": True, "text": text, "load_error": ""}
 
 
 def _build_triage_prompt(
@@ -588,16 +664,82 @@ def _judge_triage(
     poc_url: str,
     prior_reports: list,
 ) -> dict:
-    """Fetch the PoC, ask the model for one triage verdict, and validate
-    it. Raises a prefixed gl.vm.UserError on failure."""
-    poc_text = _fetch_poc_text(poc_url)
+    """Load the primary source, ask the model for one triage verdict,
+    and validate it.
+
+    poc_url is the URL bound into the report's commitment — the
+    configured primary source, and the only source this function
+    ever fetches. If it does not load, the verdict is the
+    deterministic unavailable outcome (no model call is made, so no
+    secondary evidence and no model opinion can settle anything):
+    leader and validator agree on it exactly when both fail to load,
+    and disagree with any loaded verdict, so a source that loads for
+    one side and not the other simply fails the round and stays
+    retryable. A bad model answer still raises [LLM_ERROR].
+    """
+    fetched = _try_fetch_poc_text(poc_url)
+    if not fetched["loaded"]:
+        return {
+            "validity": VALIDITY_UNAVAILABLE,
+            "severity": SEVERITY_INFO,
+            "duplicate_of": 0,
+            "confidence": "low",
+            "rationale": "The configured primary PoC source did not load.",
+            "load_error": fetched["load_error"],
+        }
     prior_ids = [int(entry["report_id"]) for entry in prior_reports]
-    prompt = _build_triage_prompt(title, description, component, poc_url, poc_text, prior_reports)
+    prompt = _build_triage_prompt(title, description, component, poc_url, fetched["text"], prior_reports)
     try:
         answer = gl.nondet.exec_prompt(prompt, response_format="json")
     except Exception:
         raise gl.vm.UserError("[LLM_ERROR] triage model call failed")
-    return _validate_triage(answer, prior_ids)
+    verdict = _validate_triage(answer, prior_ids)
+    verdict["load_error"] = ""
+    return verdict
+
+
+def _judge_primary_load(poc_url: str) -> dict:
+    """Load-check the configured primary source, without judging it.
+
+    Used by finalize_unavailable_report to re-verify in consensus
+    that the source is still unavailable before a report is made
+    final. Agreement is on "loaded" only: two sides that both fail
+    with different error classes (a 404 for one, a timeout for the
+    other) still agree the source did not load, while a source that
+    loads for either side blocks finalization.
+    """
+    fetched = _try_fetch_poc_text(poc_url)
+    return {"loaded": fetched["loaded"], "load_error": fetched["load_error"]}
+
+
+def _record_load_failure(report: Report, load_error: str) -> None:
+    """Record one consensus-agreed primary-source load failure.
+
+    Deterministic code after the round, never inside it: this is the
+    write that a raised fetch error used to roll back. The first
+    failure stamps the start of the cure window; later failures only
+    move the last-failure time and the attempt count.
+    """
+    now = _now_seconds()
+    if report.first_load_failure_at == u256(0):
+        report.first_load_failure_at = now
+    report.last_load_failure_at = now
+    report.load_attempts = report.load_attempts + u256(1)
+    report.last_load_error = load_error
+
+
+def _reset_load_failures(report: Report) -> None:
+    """Clear the load-failure record.
+
+    Done when an appeal starts a fresh triage round and when a
+    finalize re-check finds the primary source loading again, so a
+    source that recovered never carries a stale failure record into
+    a later outage.
+    """
+    report.load_attempts = u256(0)
+    report.first_load_failure_at = u256(0)
+    report.last_load_failure_at = u256(0)
+    report.last_load_error = ""
 
 
 def _program_to_dict(program: Program) -> dict:
@@ -647,6 +789,10 @@ def _report_to_dict(report: Report) -> dict:
         "appeal_count": report.appeal_count,
         "submitted_at": report.submitted_at,
         "triaged_at": report.triaged_at,
+        "load_attempts": report.load_attempts,
+        "first_load_failure_at": report.first_load_failure_at,
+        "last_load_failure_at": report.last_load_failure_at,
+        "last_load_error": report.last_load_error,
         "found": True,
     }
 
@@ -869,8 +1015,11 @@ class BugBountyTriage(gl.Contract):
         and the revealed fields and requires an exact match. Copied
         report details revealed from any other address, or against
         the original registration, revert. The PoC URL must start
-        with http:// or https://. Returns the new report id; the
-        report starts SUBMITTED and awaits triage. A failed reveal
+        with http:// or https://; bound into the commitment, it
+        becomes the report's configured primary source — the only
+        page triage will ever fetch for this report, on appeal too.
+        Returns the new report id; the report starts SUBMITTED and
+        awaits triage. A failed reveal
         consumes nothing — the registration stays usable with the
         correct fields, and a reporter who lost the salt can simply
         register again.
@@ -926,6 +1075,10 @@ class BugBountyTriage(gl.Contract):
             appeal_count=u256(0),
             submitted_at=_now_seconds(),
             triaged_at=u256(0),
+            load_attempts=u256(0),
+            first_load_failure_at=u256(0),
+            last_load_failure_at=u256(0),
+            last_load_error="",
         )
         self.report_ids.append(report_id)
         registration.report_id = report_id
@@ -960,6 +1113,18 @@ class BugBountyTriage(gl.Contract):
         original. Only paid or approved reports can be duplicated, so
         an earlier invalid or premature submission never blocks this
         report from being evaluated and paid.
+
+        The fetched page is always the report's stored poc_url — the
+        primary source bound into its commitment. No argument of
+        this method (or any other) selects a different source, so a
+        caller-chosen secondary page can never settle a payout. If
+        the primary source fails to load for both consensus sides,
+        the round agrees on an unavailable outcome instead of
+        reverting: the failure is recorded on the report, nothing is
+        paid, the report is not rejected, and it stays SUBMITTED or
+        APPEALED so triage can be retried once the page is fixed.
+        Repeated failures over the cure window are what
+        finalize_unavailable_report later acts on.
 
         After consensus, settlement is deterministic code: a valid
         report pays its fixed-table bounty from the pool when the pool
@@ -1008,7 +1173,13 @@ class BugBountyTriage(gl.Contract):
             # Agreement is exact on the three fields that decide the
             # outcome: validity, severity, and the duplicate link.
             # Confidence is recorded for transparency and does not
-            # participate in the comparison.
+            # participate in the comparison. The unavailable outcome
+            # rides on the same fields (unavailable / info / 0): it
+            # agrees only when this side also failed to load the
+            # primary source, and never with a loaded verdict. The
+            # load error class itself is not compared, so a 404 on
+            # one side and a timeout on the other still record one
+            # agreed failure.
             if mine["validity"] != leader.get("validity"):
                 return False
             if mine["severity"] != leader.get("severity"):
@@ -1022,6 +1193,25 @@ class BugBountyTriage(gl.Contract):
         # Consensus agreed. From here on everything is deterministic:
         # the agreed verdict decides the outcome, and no raw model
         # text is ever read as an instruction.
+        if verdict["validity"] == VALIDITY_UNAVAILABLE:
+            # The configured primary source did not load for either
+            # consensus side. Record the attempt and leave the report
+            # exactly as it was — still awaiting triage, still
+            # retryable, nothing paid and nothing finally rejected.
+            # The recorded validity/severity of any earlier round are
+            # left untouched: this round judged nothing.
+            _record_load_failure(report, str(verdict["load_error"]))
+            self.reports[report_id] = report
+            return {
+                "report_id": report_id,
+                "status": report.status,
+                "validity": VALIDITY_UNAVAILABLE,
+                "severity": report.severity,
+                "bounty": report.bounty,
+                "duplicate_of": report.duplicate_of,
+                "load_attempts": report.load_attempts,
+                "load_error": report.last_load_error,
+            }
         report.validity = str(verdict["validity"])
         report.severity = str(verdict["severity"])
         report.duplicate_of = u256(int(verdict["duplicate_of"]))
@@ -1055,6 +1245,8 @@ class BugBountyTriage(gl.Contract):
             "severity": report.severity,
             "bounty": report.bounty,
             "duplicate_of": report.duplicate_of,
+            "load_attempts": report.load_attempts,
+            "load_error": "",
         }
 
     @gl.public.write
@@ -1092,16 +1284,22 @@ class BugBountyTriage(gl.Contract):
         }
 
     @gl.public.write
-    def appeal_report(self, report_id: u256, new_poc_url: str) -> dict:
-        """Appeal a rejected report once, with a new PoC.
+    def appeal_report(self, report_id: u256) -> dict:
+        """Appeal a rejected report once, on its primary source.
 
         Only the registered reporter may call this, and only while the
         report is REJECTED and inside its appeal window. The appeal
-        replaces the PoC URL and moves the report to APPEALED, where
-        triage_report judges it again. A second rejection after an
-        appeal is final for this report: it moves to REJECTED_FINAL
-        and cannot be appealed again, but it never blocks a fresh
-        registration and submission of the legitimate report.
+        takes no URL: the report is re-triaged against the same
+        configured primary source bound into its commitment, so the
+        reporter fixes or completes the page at the original URL and
+        then appeals. A caller-selected secondary source can never
+        settle this report — different evidence means registering a
+        fresh report, with its own commitment and queue position.
+        The load-failure record is reset so the appeal round gets a
+        fresh cure window. A second rejection after an appeal is
+        final for this report: it moves to REJECTED_FINAL and cannot
+        be appealed again, but it never blocks a fresh registration
+        and submission of the legitimate report.
         """
         report_id = _as_u256(report_id, "report id")
         report = self._require_report(report_id)
@@ -1116,12 +1314,102 @@ class BugBountyTriage(gl.Contract):
                 "[EXPECTED] the appeal window for this report has closed; "
                 "register and submit a fresh report instead"
             )
-        clean_url = _clean_url(new_poc_url)
-        report.poc_url = clean_url
         report.appeal_count = report.appeal_count + u256(1)
         report.status = REPORT_APPEALED
+        _reset_load_failures(report)
         self.reports[report_id] = report
-        return {"report_id": report_id, "status": REPORT_APPEALED}
+        return {"report_id": report_id, "status": REPORT_APPEALED, "poc_url": report.poc_url}
+
+    @gl.public.write
+    def finalize_unavailable_report(self, report_id: u256) -> dict:
+        """Finalize a report whose primary source is permanently gone.
+
+        Anyone may call this: the caller decides nothing, the
+        recorded failure history and a fresh consensus load-check do.
+        The report must still be awaiting triage (SUBMITTED or
+        APPEALED), with at least PRIMARY_LOAD_MIN_FAILED_ATTEMPTS
+        recorded load failures and the cure window elapsed since the
+        first of them. The primary source is then re-checked in
+        consensus: if it loads again, nothing is finalized — the
+        failure record is reset and the report stays retryable for
+        ordinary triage. If it still does not load for either side,
+        the report moves to REJECTED_FINAL with no bounty, which is
+        what lets its program close and refund the pool instead of
+        staying funded behind a dead PoC forever. A finalized report
+        never blocks a fresh registration of the legitimate report.
+        """
+        report_id = _as_u256(report_id, "report id")
+        report = self._require_report(report_id)
+        program = self._require_program(report.program_id)
+        if program.status != PROGRAM_ACTIVE:
+            raise gl.vm.UserError("[EXPECTED] program is not active")
+        if report.status != REPORT_SUBMITTED and report.status != REPORT_APPEALED:
+            raise gl.vm.UserError("[EXPECTED] report is not awaiting triage")
+        if int(report.load_attempts) < PRIMARY_LOAD_MIN_FAILED_ATTEMPTS:
+            raise gl.vm.UserError(
+                "[EXPECTED] primary PoC source has not failed to load "
+                "enough times to finalize; triage it instead"
+            )
+        if int(_now_seconds()) < int(report.first_load_failure_at) + PRIMARY_LOAD_CURE_WINDOW_SECONDS:
+            raise gl.vm.UserError(
+                "[EXPECTED] primary PoC source is still inside its "
+                "cure window; it may come back and be triaged"
+            )
+        report_mem = gl.storage.copy_to_memory(report)
+        poc_url = report_mem.poc_url
+
+        def leader_fn() -> dict:
+            return _judge_primary_load(poc_url)
+
+        def validator_fn(leaders_res) -> bool:
+            if not isinstance(leaders_res, gl.vm.Return):
+                return _leader_error_is_agreeable(
+                    leaders_res,
+                    lambda: _judge_primary_load(poc_url),
+                )
+            try:
+                mine = _judge_primary_load(poc_url)
+            except Exception:
+                return False
+            leader = leaders_res.calldata
+            if not isinstance(leader, dict):
+                return False
+            return mine["loaded"] == leader.get("loaded")
+
+        load_check = gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
+
+        if load_check["loaded"]:
+            # The primary source is back: finalizing would punish a
+            # recovered report. Reset the failure record and leave
+            # the report awaiting ordinary triage.
+            _reset_load_failures(report)
+            self.reports[report_id] = report
+            return {
+                "report_id": report_id,
+                "status": report.status,
+                "validity": report.validity,
+                "bounty": report.bounty,
+                "load_attempts": report.load_attempts,
+                "load_error": "",
+            }
+        _record_load_failure(report, str(load_check["load_error"]))
+        report.status = REPORT_REJECTED_FINAL
+        report.validity = VALIDITY_UNAVAILABLE
+        report.severity = SEVERITY_INFO
+        report.duplicate_of = u256(0)
+        report.bounty = u256(0)
+        report.confidence = "low"
+        report.rationale = "The configured primary PoC source stayed unavailable past its cure window."
+        report.triaged_at = _now_seconds()
+        self.reports[report_id] = report
+        return {
+            "report_id": report_id,
+            "status": report.status,
+            "validity": report.validity,
+            "bounty": report.bounty,
+            "load_attempts": report.load_attempts,
+            "load_error": report.last_load_error,
+        }
 
     @gl.public.write
     def close_program(self, program_id: u256) -> dict:
@@ -1133,7 +1421,10 @@ class BugBountyTriage(gl.Contract):
         approved-but-unpaid bounty (VALID_APPROVED), and no rejected
         report still inside its appeal window. Closing can therefore
         never strand an approved payout or cut off an appeal by
-        refunding the pool early. The unspent pool goes back to the
+        refunding the pool early. A report whose primary source
+        stayed unavailable past its cure window is first moved to
+        REJECTED_FINAL by finalize_unavailable_report, after which it
+        no longer blocks closing. The unspent pool goes back to the
         owner in one transfer; reports already settled stay settled.
         """
         program_id = _as_u256(program_id, "program id")
