@@ -19,8 +19,10 @@ triage runs in registration order so a later copy cannot jump the
 queue, and the bounty always pays the registered reporter whoever
 triggers it. An early premature or invalid submission can never
 block a later valid one: only `VALID_PAID` / `VALID_APPROVED`
-reports can be duplicated, so a rejected or pending report is never
-a duplicate target and the legitimate report can always be
+reports submitted before the report being triaged can be
+duplicated, so a rejected or pending report is never a duplicate
+target — and neither is a later-submitted report that happened to
+be triaged and paid first — and the legitimate report can always be
 registered, evaluated, and paid afterwards. And settlement is bound
 to the configured primary source: the PoC URL hashed into the
 commitment is the only page triage ever fetches — no method accepts
@@ -38,9 +40,10 @@ The two sides of a bounty disagree by construction about severity —
 the reporter wants the highest band, the project owner the lowest —
 so neither side's word can settle it. Here the triage is produced by
 a leader and re-produced independently by every validator, each
-fetching the same PoC page and the same list of paid or approved
-reports in the program, and it is only written to state when validity, severity, and
-the duplicate link all match exactly. The bounty itself is a fixed
+fetching the same PoC page and the same list of earlier-submitted
+paid or approved reports in the program, and it is only written to
+state when validity, severity, and the duplicate link all match
+exactly. The bounty itself is a fixed
 table in the contract, computed by deterministic code from the agreed
 severity, so the model's job is only to judge the PoC — it never
 decides who gets paid or how much.
@@ -66,7 +69,8 @@ decides who gets paid or how much.
   appealed) report and settle it: `VALID_PAID` when the bounty is
   covered, `VALID_APPROVED` when the pool is short,
   `REJECTED` / `REJECTED_FINAL` for invalid reports, `DUPLICATE` for
-  reports that repeat a paid or approved one. It always fetches the
+  reports that repeat an earlier-submitted paid or approved one.
+  It always fetches the
   report's stored `poc_url` — the primary source bound into the
   commitment; no argument selects a different source. If the
   primary source fails to load for both consensus sides, the round
@@ -81,7 +85,11 @@ decides who gets paid or how much.
   Anyone may call it; the money always goes to the registered
   reporter.
 - `appeal_report` — appeal a rejected report once, inside a 30-day
-  appeal window. Only the registered reporter may appeal. It takes
+  appeal window, and only while the program is still active: an
+  appeal into a closed program reverts with
+  `[EXPECTED] program is not active`, so a report can never be
+  appealed into a program with no triage path left. Only the
+  registered reporter may appeal. It takes
   no URL: the appeal re-triages the same configured primary source,
   so the reporter fixes or completes the page at the original URL
   first. A caller-selected secondary source can never settle the
@@ -138,8 +146,14 @@ commitment registered by its reporter, so copied details revealed
 from another address — or against the original registration — revert,
 and a copy registered later queues behind the original and is judged
 against it once paid or approved. Second, only paid or approved
-reports can be duplicated, so no premature, invalid, or pending
-submission can permanently block a legitimate report. Third,
+reports submitted before the report being triaged can be
+duplicated — duplicate candidates and `duplicate_of` links only
+ever point backwards in submission order — so no premature,
+invalid, or pending submission can permanently block a legitimate
+report, and a later report paid out of order (priority window
+expired, or paid while an earlier report sat rejected) never turns
+the earlier report into its duplicate, on first triage or on appeal
+re-triage. Third,
 settlement requires the configured primary source to load: triage
 fetches only the commitment-bound `poc_url`, an appeal re-triages
 that same source, and a load failure is recorded as an agreed
@@ -179,9 +193,10 @@ model for one triage verdict with `gl.nondet.exec_prompt` and
 `gl.vm.run_nondet_unsafe(leader_fn, validator_fn)`.
 
 **The leader and the validator each do the whole job.** Both sides
-fetch the PoC page, read the report, and see the same list of paid
-or approved reports in the program (id, title, component — the most
-recent 20, in id order), then judge validity, severity, duplication, and confidence,
+fetch the PoC page, read the report, and see the same list of
+earlier-submitted paid or approved reports in the program (id,
+title, component — the most recent 20, in id order), then judge
+validity, severity, duplication, and confidence,
 and compare in deterministic code.
 
 **Agreement is exact on the three fields that decide the outcome.**
@@ -193,8 +208,9 @@ same verdict without breaking consensus.
 
 **The verdict is validated before it can be agreed on.** An invalid
 report must have severity `info`; a duplicate report must link one of
-the paid or approved reports in the same program (a link to a
-rejected, pending, or duplicate report fails validation); any other report must have
+the earlier-submitted paid or approved candidate reports (a link to
+a rejected, pending, duplicate, or later-submitted report fails
+validation); any other report must have
 `duplicate_of` 0; validity, severity, and confidence must be inside
 their allowed bands. Any deviation fails with `[LLM_ERROR]`, so a
 model that cannot report a verdict in the required shape cannot lock
@@ -231,8 +247,8 @@ outcome above.
 Storage is never read inside a nondet block: `triage_report` copies
 the report to memory with `gl.storage.copy_to_memory` first and hands
 the consensus round plain in-memory values, including the precomputed
-list of paid or approved reports. The leader and validator functions never
-reference `self`.
+list of earlier-submitted paid or approved candidate reports. The
+leader and validator functions never reference `self`.
 
 No `strict_eq` is used on any LLM output anywhere in the contract:
 the agreed verdict fields are compared with plain equality in
@@ -242,9 +258,9 @@ deterministic code.
 
 | Prefix | Meaning | Examples | Caller should |
 | --- | --- | --- | --- |
-| `[EXPECTED]` | Bad input or invalid state | Zero funding, empty title, non-http(s) PoC URL, short salt, malformed or already-registered commitment, revealing from a non-registered address or with fields that do not match the commitment, unknown program / registration / report id, triaging a settled report or one queued behind an earlier-registered pending report, appealing a report that is not rejected, already appealed, or past its appeal window, finalizing a report that is not awaiting triage, has fewer than 3 recorded load failures, or is still inside its 7-day cure window, paying a report that is not approved, closing a program with reports awaiting triage, an approved unpaid bounty, or a live appeal window | Fix the input or the state; triage the earlier report first, top up the pool for an approved bounty, register a fresh report after a closed appeal window, wait out the cure window (or fix the primary page and triage) before finalizing |
+| `[EXPECTED]` | Bad input or invalid state | Zero funding, empty title, non-http(s) PoC URL, short salt, malformed or already-registered commitment, revealing from a non-registered address or with fields that do not match the commitment, unknown program / registration / report id, triaging a settled report or one queued behind an earlier-registered pending report, appealing a report that is not rejected, already appealed, past its appeal window, or in a closed program, finalizing a report that is not awaiting triage, has fewer than 3 recorded load failures, or is still inside its 7-day cure window, paying a report that is not approved, closing a program with reports awaiting triage, an approved unpaid bounty, or a live appeal window | Fix the input or the state; triage the earlier report first, top up the pool for an approved bounty, register a fresh report after a closed appeal window, wait out the cure window (or fix the primary page and triage) before finalizing |
 | `unavailable` outcome (not an error) | The configured primary source did not load for either consensus side | PoC URL returns non-200 (`http_404`, `http_503`, ...), an empty body, or is unreachable | Nothing to fix in the call: the attempt is recorded and the report stays `SUBMITTED` / `APPEALED`. Fix the page at the primary URL and triage again, or, once 3 failures span the 7-day cure window, call `finalize_unavailable_report` |
-| `[LLM_ERROR]` | The model answer was unusable | Non-JSON answer, a validity / severity / confidence outside the allowed bands (including a model claiming `unavailable`), an invalid report whose severity is not info, a duplicate link to a report that is not paid or approved in the program, a non-duplicate report with a duplicate link | Retry; the leader rotates, so a persistent failure means the PoC page is the problem |
+| `[LLM_ERROR]` | The model answer was unusable | Non-JSON answer, a validity / severity / confidence outside the allowed bands (including a model claiming `unavailable`), an invalid report whose severity is not info, a duplicate link to a report that is not an earlier-submitted paid or approved candidate, a non-duplicate report with a duplicate link | Retry; the leader rotates, so a persistent failure means the PoC page is the problem |
 
 A `triage_report` whose primary source does not load succeeds as a
 transaction and writes exactly one thing: the recorded load
@@ -325,11 +341,13 @@ details being unable to reveal against the original registration,
 jump the triage queue, or collect the bounty, and a report whose
 primary source 404s recording its load failures while staying
 retryable and unfinalizable inside the cure window — plus the
-small-pool path (`VALID_APPROVED` → top up → `pay_bounty`) and the
-close-and-refund path. The two paths a live checklist cannot wait
-out (finalizing after the 7-day cure window, and a fixed primary
-page paying on retry) are covered by the direct tests named in
-`DEPLOY_NOTES.md`.
+small-pool path (`VALID_APPROVED` → closing refused while the
+approval is unpaid → top up → `pay_bounty` → close and refund) and
+the close-and-refund path. The paths a live checklist cannot stage
+on demand (finalizing after the 7-day cure window, a fixed primary
+page paying on retry, out-of-order triage duplicate candidates,
+and appealing after closure) are covered by the direct tests named
+in `DEPLOY_NOTES.md`.
 
 ## Tests
 
@@ -350,7 +368,11 @@ load-failure record reset), second rejection after appeal →
 reports, a caller-selected secondary source being unable to settle
 an appeal payout (no URL argument exists, and a valid secondary
 page pays nothing while the primary source 404s), duplicate linking
-the original report and paying nothing,
+the original report and paying nothing, out-of-order triage never
+treating a later-submitted paid report as a duplicate candidate
+(first triage after the priority window expires, and appeal
+re-triage — the later report is not shown to the model and a
+verdict linking it is refused),
 a premature invalid submission not blocking the later legitimate
 report (including a verdict linking the rejected report being
 refused), a finally-rejected report being resubmitted fresh and
@@ -375,9 +397,10 @@ the cure window so the program can refund (and a fresh legitimate
 report still being paid), the finalize re-check resetting the
 failure record when the source has recovered, double triage
 and unknown ids, closing blocked by open reports, by an approved
-unpaid bounty, and during a live appeal window (then allowed after
-it, with the appeal itself closed), the refund on close, and all
-views.
+unpaid bounty (then allowed once it is paid), and during a live
+appeal window (then allowed after it), appealing after program
+closure reverting on the explicit active check, the refund on
+close, and all views.
 
 ```bash
 ./.venv/bin/python -m pytest tests/direct -q
@@ -386,13 +409,17 @@ views.
 
 ## Limitations
 
-- **Duplicate detection only sees the program's own paid or approved
-  reports.** The model compares a report against the most recent 20
-  `VALID_PAID` / `VALID_APPROVED` reports in the same program only.
-  The same bug reported to two different programs is not linked, and
-  a duplicate of a paid report older than the most recent 20 may not
-  be linked. Rejected and pending reports are deliberately never
-  duplicate targets, so they cannot block a legitimate report.
+- **Duplicate detection only sees the program's own
+  earlier-submitted paid or approved reports.** The model compares a
+  report against the most recent 20 `VALID_PAID` / `VALID_APPROVED`
+  reports in the same program that were submitted before it. The
+  same bug reported to two different programs is not linked, and a
+  duplicate of a paid report older than the most recent 20 may not
+  be linked. Rejected, pending, and later-submitted reports are
+  deliberately never duplicate targets, so they cannot block a
+  legitimate report; if triage runs out of submission order and a
+  later report of the same bug is paid first, the earlier report is
+  still judged on its own merits and can also be paid.
 - **The PoC page must carry the evidence early.** The judge reads at
   most the first 12,000 characters of the PoC page, so a PoC that
   buries the reproduction steps deep in markup (or behind scripts

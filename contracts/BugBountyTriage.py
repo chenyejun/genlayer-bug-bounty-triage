@@ -31,7 +31,12 @@ pending report is never shown to the model as a duplicate target and
 can never be linked as one, so the legitimate report can always be
 registered, evaluated, and paid afterwards — including as a fresh
 submission by a reporter whose earlier attempt was rejected for
-good.
+good. Duplicate candidates are further limited to reports submitted
+before the report being triaged: if triage runs out of submission
+order — the priority window expired, or an appeal is re-triaged
+after a later report was paid — the later report is neither shown
+as a candidate nor accepted as a duplicate link, so an earlier
+report is always judged on its own merits.
 
 Why consensus, and why a fixed table: the two sides of a bounty
 disagree by construction about severity — the reporter wants the
@@ -96,7 +101,9 @@ program's own pool. close_program refunds whatever is left in the
 pool to the project owner, and only while no report is awaiting
 triage, no approved bounty is unpaid, and no rejected report is
 still inside its appeal window — closing can never strand a payout
-or cut off an appeal.
+or cut off an appeal. An appeal likewise requires the program to
+still be active, so a report can never be appealed into a closed
+program where no triage path remains.
 """
 
 import hashlib
@@ -519,8 +526,9 @@ def _build_triage_prompt(
     """Build the exact prompt both consensus sides run.
 
     The prompt is a pure function of the stored report, the fetched PoC
-    page, and the paid or approved reports in the same program, so
-    leader and validator judge the same question. It asks for one triage verdict
+    page, and the earlier-submitted paid or approved reports in the
+    same program, so leader and validator judge the same question.
+    It asks for one triage verdict
     — validity, severity, duplicate link, confidence, rationale — and
     never asks for a funding decision, because the contract derives the
     bounty from the agreed severity itself.
@@ -532,7 +540,7 @@ def _build_triage_prompt(
             + " [" + entry["component"] + "]"
         )
     if len(prior_lines) == 0:
-        prior_block = "  (no paid or approved reports in this program)"
+        prior_block = "  (no earlier-submitted paid or approved reports in this program)"
     else:
         prior_block = "\n".join(prior_lines)
     return (
@@ -549,10 +557,12 @@ def _build_triage_prompt(
         "Proof-of-concept page:\n"
         + poc_text
         + "\n\n"
-        "Reports in the same program that are already paid or approved "
+        "Reports in the same program that were submitted before this "
+        "one and are already paid or approved "
         "(the only reports this one can duplicate — same underlying "
-        "bug, not just the same component; rejected, invalid, or "
-        "still-pending reports never make a report a duplicate):\n"
+        "bug, not just the same component; rejected, invalid, "
+        "still-pending, or later-submitted reports never make a "
+        "report a duplicate):\n"
         + prior_block
         + "\n\n"
         "Return ONLY a JSON object with exactly these fields:\n"
@@ -562,7 +572,7 @@ def _build_triage_prompt(
         "vulnerability in the named component, invalid when it shows "
         "expected behaviour, a non-issue, or nothing reproducible, and "
         "duplicate when it is the same underlying bug as one of the "
-        "paid or approved reports listed above. severity is critical for remote "
+        "earlier-submitted paid or approved reports listed above. severity is critical for remote "
         "code execution, full account takeover, or SSRF reaching "
         "internal services; high for stored XSS, authentication bypass, "
         "or data exposure of other users; medium for reflected XSS, "
@@ -570,7 +580,7 @@ def _build_triage_prompt(
         "with little practical impact; info for valid reports with no "
         "security impact. An invalid report must have severity info. "
         "A duplicate report must have duplicate_of set to the id of "
-        "the paid or approved report it duplicates; any other report must have "
+        "the earlier-submitted paid or approved report it duplicates; any other report must have "
         "duplicate_of 0. confidence is high, medium, or low. rationale "
         "summarizes the judgement in one or two sentences."
     )
@@ -583,8 +593,9 @@ def _validate_triage(verdict: dict, prior_ids: list) -> dict:
     validity / severity / confidence value outside the allowed bands,
     a non-integer duplicate_of, an invalid report whose severity is
     not info, a duplicate report whose duplicate_of is not one of the
-    paid or approved reports in the program, or a non-duplicate report whose
-    duplicate_of is not 0. Every message is a fixed string, never
+    earlier-submitted paid or approved candidate reports, or a
+    non-duplicate report whose duplicate_of is not 0. Every message
+    is a fixed string, never
     built from model output, so the error is identical on both
     consensus sides.
     """
@@ -608,7 +619,7 @@ def _validate_triage(verdict: dict, prior_ids: list) -> dict:
     if validity == VALIDITY_INVALID and severity != SEVERITY_INFO:
         raise gl.vm.UserError("[LLM_ERROR] an invalid report must have severity info")
     if validity == VALIDITY_DUPLICATE and duplicate_of not in prior_ids:
-        raise gl.vm.UserError("[LLM_ERROR] a duplicate report must link a paid or approved report in this program")
+        raise gl.vm.UserError("[LLM_ERROR] a duplicate report must link a paid or approved report submitted before this report")
     if validity != VALIDITY_DUPLICATE and duplicate_of != 0:
         raise gl.vm.UserError("[LLM_ERROR] a non-duplicate report must have duplicate_of 0")
     return {
@@ -802,8 +813,9 @@ class BugBountyTriage(gl.Contract):
 
     Programs hold a GEN pool funded by their owner. Reports are
     triaged by validator consensus against their PoC page and the
-    program's paid or approved reports; the agreed severity decides
-    the bounty from a fixed table, and the pool pays it when it can.
+    program's earlier-submitted paid or approved reports; the agreed
+    severity decides the bounty from a fixed table, and the pool pays
+    it when it can.
     """
 
     program_counter: u256
@@ -836,23 +848,29 @@ class BugBountyTriage(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] report does not exist")
         return self.reports[report_id]
 
-    def _prior_reports_for(self, program_id: u256, exclude_report_id: u256) -> list:
+    def _prior_reports_for(self, program_id: u256, before_report_id: u256) -> list:
         """Reports a new verdict may duplicate, for duplicate detection.
 
-        Only reports in the same program that are already VALID_PAID
-        or VALID_APPROVED qualify. A premature or invalid submission —
-        rejected, finally rejected, duplicate, or still pending — is
-        never a duplicate target, so it cannot permanently block the
-        legitimate report that comes after it; the model is not even
-        shown it, and a verdict linking it fails validation. The most
-        recent MAX_PRIOR_REPORTS qualifying reports are shown, in id
-        order. Only id, title, and component are shown to the model:
-        enough to spot the same bug twice, without handing it the
-        whole program history.
+        Only reports in the same program that were submitted before
+        the report being triaged (report ids are assigned in
+        submission order, so a smaller id means submitted earlier)
+        and are already VALID_PAID or VALID_APPROVED qualify. A
+        premature or invalid submission — rejected, finally rejected,
+        duplicate, or still pending — is never a duplicate target, so
+        it cannot permanently block the legitimate report that comes
+        after it; the model is not even shown it, and a verdict
+        linking it fails validation. A later-submitted report is
+        likewise never a candidate, even if out-of-order triage (an
+        expired priority window, an appeal re-triage) paid it first:
+        duplicate links only ever point backwards in submission
+        order. The most recent MAX_PRIOR_REPORTS qualifying reports
+        are shown, in id order. Only id, title, and component are
+        shown to the model: enough to spot the same bug twice,
+        without handing it the whole program history.
         """
         prior = []
         for rid in self.report_ids:
-            if rid == exclude_report_id:
+            if int(rid) >= int(before_report_id):
                 continue
             candidate = self.reports[rid]
             if candidate.program_id != program_id:
@@ -1099,7 +1117,8 @@ class BugBountyTriage(gl.Contract):
         does. The report must be SUBMITTED (first triage) or APPEALED
         (triage of an appeal). The leader fetches the PoC page and
         judges validity, severity, and duplication against the
-        program's paid or approved reports; the validator re-runs the same
+        program's earlier-submitted paid or approved reports; the
+        validator re-runs the same
         judgement and the round only finalizes when validity, severity,
         and duplicate_of all match exactly. If consensus fails, the
         transaction does not finalize and the report stays SUBMITTED or
@@ -1110,9 +1129,11 @@ class BugBountyTriage(gl.Contract):
         priority window, this call reverts and can be retried after
         the earlier report is triaged (anyone may triage it). A later
         copy therefore cannot be rushed to payout ahead of the
-        original. Only paid or approved reports can be duplicated, so
-        an earlier invalid or premature submission never blocks this
-        report from being evaluated and paid.
+        original. Only earlier-submitted paid or approved reports can
+        be duplicated, so an earlier invalid or premature submission
+        never blocks this report from being evaluated and paid, and a
+        later-submitted report paid out of order is never linked as
+        this report's duplicate target.
 
         The fetched page is always the report's stored poc_url — the
         primary source bound into its commitment. No argument of
@@ -1287,9 +1308,13 @@ class BugBountyTriage(gl.Contract):
     def appeal_report(self, report_id: u256) -> dict:
         """Appeal a rejected report once, on its primary source.
 
-        Only the registered reporter may call this, and only while the
-        report is REJECTED and inside its appeal window. The appeal
-        takes no URL: the report is re-triaged against the same
+        Only the registered reporter may call this, and only while
+        the program is still active, the report is REJECTED, and it
+        is inside its appeal window. The active check is explicit —
+        not left to close_program waiting out appeal windows — so an
+        appeal can never enter a closed program where no triage path
+        remains. The appeal takes no URL: the report is re-triaged
+        against the same
         configured primary source bound into its commitment, so the
         reporter fixes or completes the page at the original URL and
         then appeals. A caller-selected secondary source can never
@@ -1305,6 +1330,9 @@ class BugBountyTriage(gl.Contract):
         report = self._require_report(report_id)
         if gl.message.sender_address != report.reporter:
             raise gl.vm.UserError("[EXPECTED] only the reporter can appeal a report")
+        program = self._require_program(report.program_id)
+        if program.status != PROGRAM_ACTIVE:
+            raise gl.vm.UserError("[EXPECTED] program is not active")
         if report.status != REPORT_REJECTED:
             raise gl.vm.UserError("[EXPECTED] only a rejected report can be appealed")
         if report.appeal_count != u256(0):

@@ -594,6 +594,99 @@ def test_triage_duplicate_links_original_report():
             contract.pay_bounty(2)
 
 
+def test_out_of_order_triage_later_report_is_not_a_duplicate_candidate():
+    """Duplicate candidates are limited to reports submitted before
+    the report being triaged. If the priority window expires and a
+    later-submitted report is triaged (and paid) first, the earlier
+    report is still judged on its own merits: the later report is
+    not shown to the model as a candidate, and a verdict linking it
+    as duplicate_of is refused."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+        _submit(contract, vm, reporter, 1)
+        _submit(contract, vm, stranger, 1, url=URL_DUP, title="Stored XSS in comments, again", component="web-frontend")
+
+        # The priority window expires with report 1 still pending, so
+        # the later-submitted report 2 is triaged first and paid.
+        vm.warp("2026-12-31T00:00:01Z")
+        _mock_triage(vm, URL_DUP, PAGE_DUP, _triage_answer("valid", "high"))
+        result = _triage(vm, contract, 2)
+        assert result["status"] == "VALID_PAID"
+        assert result["bounty"] == 5 * ONE_GEN
+
+        # A verdict calling the earlier report a duplicate of the
+        # later one is invalid: report 2 was submitted after report 1,
+        # so it is not a duplicate candidate for it.
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("duplicate", "high", duplicate_of=2))
+        with vm.expect_revert("[LLM_ERROR] a duplicate report must link a paid or approved report submitted before this report"):
+            _triage(vm, contract, 1)
+        assert contract.get_report(1)["status"] == "SUBMITTED"
+
+        # The model is not even shown report 2: the prompt's
+        # candidate block is empty for report 1. The mock only
+        # answers a prompt that says so.
+        vm.clear_mocks()
+        vm.mock_web(re.escape(URL_XSS), {"status": 200, "body": PAGE_XSS})
+        vm.mock_llm(
+            r"\(no earlier-submitted paid or approved reports in this program\)",
+            json.dumps(_triage_answer("valid", "high")),
+        )
+        result = _triage(vm, contract, 1)
+
+        assert result["status"] == "VALID_PAID"
+        assert result["duplicate_of"] == 0
+        assert result["bounty"] == 5 * ONE_GEN
+        assert contract.get_program(1)["pool_balance"] == 10 * ONE_GEN
+        assert contract.get_program(1)["total_paid"] == 10 * ONE_GEN
+
+
+def test_appeal_retriage_cannot_duplicate_later_submitted_report():
+    """The earlier-submitted restriction also applies on appeal
+    re-triage: a report paid after the appealed report was submitted
+    is not a duplicate candidate for it."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+        _submit(contract, vm, reporter, 1, url=URL_INVALID, title="Search reflects my query", component="web-frontend")
+        _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
+        _triage(vm, contract, 1)
+        assert contract.get_report(1)["status"] == "REJECTED"
+
+        # A later-submitted report of a real bug is paid while
+        # report 1 sits rejected.
+        _submit(contract, vm, stranger, 1, url=URL_XSS, title="Stored XSS in comments", component="web-frontend")
+        _mock_triage(vm, URL_XSS, PAGE_XSS, _triage_answer("valid", "high"))
+        result = _triage(vm, contract, 2)
+        assert result["status"] == "VALID_PAID"
+
+        # The reporter fixes the primary page and appeals. A verdict
+        # linking the later-submitted paid report is refused...
+        vm.sender = reporter
+        contract.appeal_report(1)
+        _mock_triage(vm, URL_INVALID, PAGE_XSS, _triage_answer("duplicate", "high", duplicate_of=2))
+        with vm.expect_revert("[LLM_ERROR] a duplicate report must link a paid or approved report submitted before this report"):
+            _triage(vm, contract, 1)
+        assert contract.get_report(1)["status"] == "APPEALED"
+
+        # ...and the appeal is judged on its own merits instead.
+        vm.clear_mocks()
+        vm.mock_web(re.escape(URL_INVALID), {"status": 200, "body": PAGE_XSS})
+        vm.mock_llm(
+            r"\(no earlier-submitted paid or approved reports in this program\)",
+            json.dumps(_triage_answer("valid", "high")),
+        )
+        result = _triage(vm, contract, 1)
+
+        assert result["status"] == "VALID_PAID"
+        assert result["duplicate_of"] == 0
+        assert result["bounty"] == 5 * ONE_GEN
+        assert contract.get_program(1)["pool_balance"] == 10 * ONE_GEN
+        assert contract.get_program(1)["total_paid"] == 10 * ONE_GEN
+
+
 # -- consensus agreement -------------------------------------------------
 
 
@@ -1332,6 +1425,40 @@ def test_close_blocked_during_appeal_window_then_allowed():
         result = contract.close_program(1)
         assert result["status"] == "CLOSED"
         assert result["refunded"] == 20 * ONE_GEN
+
+
+def test_appeal_after_program_closure_reverts():
+    """An appeal can never enter a closed program, where no triage
+    path remains: appeal_report checks the program is still active
+    instead of relying only on close_program waiting out the appeal
+    window."""
+    vm = _setup()
+    with vm.activate():
+        contract, owner, reporter, stranger = _deploy(vm)
+        _create_program(contract, vm, owner)
+        _submit(contract, vm, reporter, 1, url=URL_INVALID, title="Search reflects my query", component="web-frontend")
+        _mock_triage(vm, URL_INVALID, PAGE_INVALID, _triage_answer("invalid", "info"))
+        _triage(vm, contract, 1)
+        assert contract.get_report(1)["status"] == "REJECTED"
+
+        # Closing waits out the live appeal window first.
+        vm.sender = owner
+        with vm.expect_revert("[EXPECTED] program still has a report inside its appeal window"):
+            contract.close_program(1)
+
+        vm.warp("2026-12-31T00:00:01Z")
+        result = contract.close_program(1)
+        assert result["status"] == "CLOSED"
+        assert result["refunded"] == 20 * ONE_GEN
+
+        # The appeal is refused because the program is closed, and
+        # nothing about the report changes.
+        vm.sender = reporter
+        with vm.expect_revert("[EXPECTED] program is not active"):
+            contract.appeal_report(1)
+        report = contract.get_report(1)
+        assert report["status"] == "REJECTED"
+        assert report["appeal_count"] == 0
 
 
 # -- views ---------------------------------------------------------------

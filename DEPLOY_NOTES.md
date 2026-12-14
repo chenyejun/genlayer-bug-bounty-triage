@@ -209,7 +209,7 @@ salt), then call `triage_report(4)`.
   `duplicate_of` is `1`.
 - Verify with `get_program(1)`: `pool_balance` is unchanged.
 
-### 9. Small pool — `VALID_APPROVED`, top up, `pay_bounty`
+### 9. Small pool — `VALID_APPROVED`, closure refused, top up, `pay_bounty`, close
 
 Create a second program with only 2 GEN attached
 (`create_program("API bounty", "Bugs in the API.")`, value 2 GEN),
@@ -224,6 +224,12 @@ submit the SSRF report to it (fresh salt), and triage it.
   `2000000000000000000`, `total_paid` is `0`.
 - Negative check: `pay_bounty(5)` now reverts with
   `[EXPECTED] program pool cannot cover the bounty yet`.
+- Closure with the unpaid approval is refused: `close_program(2)`
+  from the owner reverts with
+  `[EXPECTED] program still has an approved unpaid bounty`, and
+  `get_program(2)` still shows `ACTIVE` with the 2 GEN pool intact
+  — closing cannot refund the pool out from under the approved
+  bounty.
 - Top up the pool: `top_up_program(2)` with 10 GEN attached.
 - Verify with `get_program(2)`: `pool_balance` is
   `12000000000000000000`.
@@ -235,6 +241,12 @@ submit the SSRF report to it (fresh salt), and triage it.
   `2000000000000000000`, `total_paid` is `10000000000000000000`.
 - Negative check: a second `pay_bounty(5)` reverts with
   `[EXPECTED] report does not have an approved unpaid bounty`.
+- Now that the approved bounty is paid, closing succeeds:
+  `close_program(2)` from the owner returns `status` `CLOSED`,
+  `refunded` `2000000000000000000` (the 2 GEN left after paying
+  10 GEN from the topped-up 12 GEN pool). Verify with
+  `get_program(2)`: `status` is `CLOSED`, `pool_balance` is `0`,
+  and the owner wallet balance increased by the refund.
 
 ### 10. `close_program` — refund path
 
@@ -254,9 +266,10 @@ no live appeal window (all four reports are settled). Call
   with `[EXPECTED] program is not active`.
 - Negative check, close from any other wallet: reverts with
   `[EXPECTED] only the program owner can close a program`.
-- Negative check, close program 2 while it still has an open report
-  (submit one first and do not triage it): reverts with
-  `[EXPECTED] program still has reports awaiting triage`.
+- Closing with a report still awaiting triage is demonstrated in
+  step 12 (`close_program(4)` reverts with
+  `[EXPECTED] program still has reports awaiting triage`), and
+  closing with an approved unpaid bounty in step 9.
 
 ### 11. Payout-safety demonstrations
 
@@ -359,7 +372,40 @@ component `web-frontend`, fresh salt. Note the report id.
    (a recovered source is never finalized; its failure record is
    reset).
 
-### 13. Views
+### 13. Duplicate order and appeal after closure — direct-test covered
+
+Two guards cannot be staged honestly in a live checklist session,
+so they are pinned by direct tests instead; nothing in this step
+is a live call.
+
+- **Out-of-order triage duplicate candidates.** Duplicate
+  candidates and `duplicate_of` links are limited to reports
+  submitted before the report being triaged. Staging the
+  first-triage case live means waiting out the 30-day priority
+  window so a later-submitted report can be triaged and paid
+  first; staging the appeal case live still cannot force the model
+  to return a verdict linking the later report, which is the
+  refusal that needs demonstrating. The direct tests
+  `test_out_of_order_triage_later_report_is_not_a_duplicate_candidate`
+  (priority window expired, later report paid first: it is not
+  shown to the model as a candidate, a verdict linking it is
+  refused with `[LLM_ERROR]`, and the earlier report then pays on
+  its own merits) and
+  `test_appeal_retriage_cannot_duplicate_later_submitted_report`
+  (same restriction on appeal re-triage) cover both paths. The
+  ordinary backwards link is demonstrated live in step 8 and
+  step 11B.
+- **Appeal after closure.** `appeal_report` explicitly requires
+  the program to still be active and reverts with
+  `[EXPECTED] program is not active` otherwise, so an appeal can
+  never enter a closed program with no triage path. Live, closing
+  already waits out every live appeal window (step 10), so by the
+  time a program can close, an appeal is also past its window;
+  the explicit guard is defense in depth and its exact error is
+  pinned by the direct test
+  `test_appeal_after_program_closure_reverts`.
+
+### 14. Views
 
 - `get_program_reports(1)`: four reports, ids `[1, 2, 3, 4]`, in
   submission order.
